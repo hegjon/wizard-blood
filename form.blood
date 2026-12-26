@@ -1,0 +1,372 @@
+/// setup-form.sh's non-UI logic: the keyboard list, username rules, the hostname and the
+/// timezone guess, and running the programs they ask. Ported from wizard-rs `src/form.rs`.
+/// Prompts live in ui.blood.
+namespace wizard
+
+@derive(Eq)
+pub struct Layout {
+    pub label: str,
+    pub keymap: str,
+    /// `none` when the row has no input method, as omarchy_prompt_keyboard defaults it.
+    pub im: str,
+    pub xkb: str,
+}
+
+/// `OMARCHY_KEYBOARD_LAYOUTS`, copied verbatim from setup-form.sh into ref/.
+pub fn layouts() -> Vec<Layout> {
+    let out: Vec<Layout> = []
+    let open = "OMARCHY_KEYBOARD_LAYOUTS=$$'"
+    let from = (LAYOUTS_SH.find(open) ?? 0) + open.len()
+    let to = LAYOUTS_SH.rfind("'") ?? LAYOUTS_SH.len()
+    for l in "${LAYOUTS_SH[from..to]}".split("\n") {
+        if !l.contains("|") { continue }
+        let f = l.split("|")
+        while f.len() < 4 { f.push("") }
+        out.push(Layout {
+            label: f[0].clone(),
+            keymap: f[1].clone(),
+            im: if f[2].is_empty() { "none" } else { f[2].clone() },
+            xkb: f[3].clone(),
+        })
+    }
+    out
+}
+
+pub const DEFAULT_KEYBOARD: str = "English (US)"
+pub const HOSTNAME_DEFAULT: str = "omarchy"
+
+const RESERVED: str = " root bin daemon mail ftp http nobody dbus systemd-coredump systemd-network systemd-oom systemd-journal-remote systemd-resolve systemd-timesync tss uuidd alpm git avahi cups cups-browsed lp _talkd polkitd rtkit qemu brltty gluster rpc libvirt-qemu pcscd nvidia-persistenced sddm "
+
+@derive(Copy, Eq)
+pub enum NameCheck {
+    Fine,
+    Invalid,
+    Reserved,
+}
+
+priv fn lower_byte(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+priv fn digit_byte(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `^[a-z_][a-z0-9_-]*[$]?$` then the reserved list. (omarchy_username_taken is `return 1`.)
+pub fn check_username(u: str) -> NameCheck {
+    let n = u.len()
+    if n > 0 && u.byte(n - 1) == '$' { n -= 1 }
+    if n == 0 || !(lower_byte(u.byte(0)) || u.byte(0) == '_') { return NameCheck.Invalid }
+    for i in 1..n {
+        let b = u.byte(i)
+        if !(lower_byte(b) || digit_byte(b) || b == '_' || b == '-') { return NameCheck.Invalid }
+    }
+    if RESERVED.contains(" $u ") { NameCheck.Reserved } else { NameCheck.Fine }
+}
+
+/// `^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`
+pub fn hostname_ok(h: str) -> bool {
+    let n = h.len()
+    if n == 0 || n > 63 || h.byte(0) == '-' || h.byte(n - 1) == '-' { return false }
+    for i in 0..n {
+        if !std.text.is_ascii_alnum(h.byte(i)) && h.byte(i) != '-' { return false }
+    }
+    true
+}
+
+/// omarchy_hostname_slug: lowercase, runs of non-[a-z0-9] to `-`, trimmed.
+pub fn slug(s: str) -> str {
+    let low = std.text.lower(s)
+    let out = ""
+    let dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if lower_byte(b) || digit_byte(b) {
+            if dash && !out.is_empty() { out.push("-") }
+            dash = false
+            out.push(low[i..i + 1])
+        } else {
+            dash = true
+        }
+    }
+    out
+}
+
+/// bash `${s:0:n}`: the first n characters.
+priv fn head(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == n { break }
+        std.text.push_char(mut out, c)
+        i += 1
+    }
+    out
+}
+
+/// `s` up to its first space.
+priv fn first_word(s: str) -> str { "${s[..s.find(" ") ?? s.len()]}" }
+
+/// `$(<path)`: a file without its trailing newlines.
+priv fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(s) = read_text(path) else { return .None }
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '\n' { n -= 1 }
+    .Some("${s[..n]}")
+}
+
+priv fn has_any(s: str, keys: Vec<str>) -> bool {
+    for k in keys {
+        if s.contains(k) { return true }
+    }
+    false
+}
+
+/// sed 's/([^)]*)//g'
+priv fn unparen(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = s.find_from("(", at) ?? s.len()
+        let close = if open < s.len() { s.find_from(")", open) ?? s.len() } else { s.len() }
+        if close == s.len() { break }
+        out.push(s[at..open])
+        at = close + 1
+    }
+    out.push(s[at..])
+    out
+}
+
+/// omarchy_hardware_name
+pub fn hardware_name(dmi: str, tree: str) -> str needs { std.sys.Fs } {
+    let vendor = ""
+    let model = ""
+    if read("$dmi/sys_vendor") is .Some(v) {
+        let f = if std.text.lower(v) == "lenovo" { "product_version" } else { "product_name" }
+        model = read("$dmi/$f") ?? ""
+        vendor = v
+    } else if read_file(tree) is .Some(b) {
+        let m = std.text.from_utf8_lossy(b).replace("\0", "")
+        vendor = first_word(m)
+        model = "${m[vendor.len()..]}"
+    }
+    let vl = std.text.lower(vendor)
+    let ml = std.text.lower(model)
+    let all = "$vl $ml"
+    if has_any(all, ["qemu", "virtualbox", "vmware", "virtual machine", "kvm", "parallels", "bochs"])
+        || all.starts_with("xen ") {
+        return "vm"
+    }
+    if has_any(vl, ["to be filled", "default string", "not applicable", "system manufacturer"]) { vendor = "" }
+    if has_any(ml, ["to be filled", "default string", "not applicable", "system product name"]) { model = "" }
+    let first = slug(first_word(vendor))
+    let maker = match first {
+        "asustek" => "asus",
+        "micro-star" => "msi",
+        "hewlett-packard" => "hp",
+        _ => first.clone(),
+    }
+    let words = slug(unparen(model)).split("-")
+    let i: u64 = if words[0] == maker || words[0] == first { 1 } else { 0 }
+    let short = ""
+    for k in i..std.num.min(i + 2, words.len()) { short.push(words[k]) }
+    "${head(maker, 12)} ${head(short, 16)}"
+}
+
+/// omarchy_generate_hostname
+pub fn generate_hostname(username: str, hardware: str) -> str {
+    let hw = if std.text.trim(hardware).is_empty() { HOSTNAME_DEFAULT } else { hardware.clone() }
+    let h = slug("${head(username, 30)} $hw")
+    if hostname_ok(h) { h } else { HOSTNAME_DEFAULT }
+}
+
+/// The guess moves to the top when it is a real zone.
+pub fn order_zones(zones: Vec<str>, guess: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if zones.contains(guess) { out.push(guess.clone()) }
+    for z in zones {
+        if z != guess { out.push(z.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- programs
+
+/// What a program that ran printed.
+pub struct Ran {
+    pub ok: bool,
+    pub out: str,
+}
+
+/// `program args…`, looked up on PATH.
+pub fn cmd(program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// Starts `c` with its output kept for `collect` and its errors dropped; None when it can't start.
+priv fn start(c: std.sys.Command, stdin: std.sys.StdinMode) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    try {
+        .Some(std.sys.spawn_io(c, std.sys.SpawnOptions {
+            stdin,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+        })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Waits for a started program and takes what it printed; None when it didn't start.
+priv fn collect(move c: Option<std.sys.IoChild>) -> Option<Ran> needs { std.sys.Process } {
+    match move c {
+        .Some(child) => {
+            try {
+                let o = std.sys.IoChild.close(move child)?
+                .Some(Ran { ok: o.status == std.sys.Exit.Code(0), out: o.stdout })
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// `$(program args… </dev/null 2>/dev/null)`; None when it can't start.
+pub fn capture(c: std.sys.Command) -> Option<Ran> needs { std.sys.Process } {
+    collect(start(c, std.sys.StdinMode.Null))
+}
+
+/// openssl passwd -6 -stdin, as setup-form.sh hashes.
+pub fn password_hash(pw: str) -> Option<str> needs { std.sys.Process } {
+    let c = start(cmd("openssl", ["passwd", "-6", "-stdin"]), std.sys.StdinMode.Pipe)
+    match move c {
+        .Some(child) => {
+            let sent = try {
+                child.write_all(pw)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let r = collect(.Some(move child))
+            if r is .Some(ran) {
+                let h = std.text.trim(ran.out)
+                if sent && ran.ok && !h.is_empty() { return .Some(h) }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// The timezone list and the geo guess, which run while the visitor reads the greeter.
+pub struct Lookups {
+    priv list: Option<std.sys.IoChild>,
+    priv geo: Option<std.sys.IoChild>,
+}
+
+/// Starts both; neither when the timezone is preset and never asked (`wanted` false).
+pub fn Lookups.start(wanted: bool) -> Lookups needs { std.sys.Env, std.sys.Process } {
+    let list: Option<std.sys.IoChild> = if wanted && std.sys.Env.var("OMARCHY_TIMEZONES_FILE").is_none() {
+        start(cmd("timedatectl", ["list-timezones"]), std.sys.StdinMode.Null)
+    } else {
+        .None
+    }
+    let geo: Option<std.sys.IoChild> = if wanted && std.sys.Env.var("OMARCHY_NO_GEO").is_none() {
+        start(cmd("curl", ["-fsS", "--max-time", "5", "https://geo.omarchy.org/"]), std.sys.StdinMode.Null)
+    } else {
+        .None
+    }
+    Lookups { list, geo }
+}
+
+/// Waits for both: `timedatectl list-timezones`, and omarchy_prompt_timezone's guess ("" without
+/// one).
+pub fn Lookups.finish(move l: Lookups) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let Lookups { list, geo } = move l
+    let listed = collect(move list)
+    let text = if std.sys.Env.var("OMARCHY_TIMEZONES_FILE") is .Some(p) {
+        read_text(p) ?? ""
+    } else if listed is .Some(r) {
+        r.out.clone()
+    } else {
+        ""
+    }
+    let guess = ""
+    if collect(move geo) is .Some(r) {
+        if r.ok { guess = geo_timezone(r.out) }
+    }
+    (std.text.lines(text), guess)
+}
+
+/// Stops both, for a wizard that ends without asking for the timezone.
+pub fn Lookups.drop(move l: Lookups) needs { std.sys.Process } {
+    let Lookups { list, geo } = move l
+    stop(move list)
+    stop(move geo)
+}
+
+priv fn stop(move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move c {
+        .Some(child) => std.sys.IoChild.abort(move child),
+        .None => {}
+    }
+}
+
+/// The timezone geo.omarchy.org answered, or "".
+priv fn geo_timezone(body: str) -> str {
+    try {
+        json_str(std.json.Value.parse(body)?, "timezone")
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+test "the keyboard list" {
+    let l = layouts()
+    assert l.len() >= 50
+    assert l[0] == Layout { label: "English (US)", keymap: "us", im: "none", xkb: "" }
+    let seen: u64 = 0
+    for r in l {
+        if r.keymap == "jp106" && r.im == "mozc" { seen += 1 }
+        if r.im == "hangul" && r.xkb == "kr:kr104" { seen += 1 }
+        if r.xkb == "la" && r.im == "none" { seen += 1 }
+        assert " none mozc hangul pinyin chewing cangjie5 ".contains(" ${r.im} ")
+        assert "  kr kr:kr104 la ".contains(" ${r.xkb} ")
+        assert !r.keymap.is_empty() && !r.label.contains("'")
+    }
+    assert seen >= 3
+}
+
+test "usernames" {
+    for ok in ["jonny", "_a", "a-b_1", "x$$", "rootx"] { assert check_username(ok) == NameCheck.Fine }
+    for bad in ["", "Jonny", "1a", "-a", "a b", "a$$b", "$$", "æ"] {
+        assert check_username(bad) == NameCheck.Invalid
+    }
+    assert check_username("root") == NameCheck.Reserved
+    assert check_username("_talkd") == NameCheck.Reserved
+}
+
+test "hostnames" {
+    assert slug("  Jonny's  ThinkPad (X1) ") == "jonny-s-thinkpad-x1"
+    assert generate_hostname("jonny", "lenovo thinkpadx200") == "jonny-lenovo-thinkpadx200"
+    assert generate_hostname("jonny", "  ") == "jonny-omarchy"
+    assert generate_hostname("___", " ") == "omarchy"
+    assert hostname_ok("a") && !hostname_ok("-a") && !hostname_ok(repeat("a", 64))
+}
+
+test "parentheses go from a model name" {
+    assert unparen("Zenbook 14 (UX3405MA) extra") == "Zenbook 14  extra"
+    assert unparen("a (b") == "a (b"
+}
+
+test "zone order" {
+    assert order_zones(["A", "B", "C"], "C") == ["C", "A", "B"]
+    assert order_zones(["A", "B", "C"], "X") == ["A", "B", "C"]
+}
+
+test "the geo answer" {
+    assert geo_timezone("{\"timezone\":\"Europe/Athens\"}") == "Europe/Athens"
+    assert geo_timezone("<html>") == ""
+}

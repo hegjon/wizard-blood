@@ -1,0 +1,678 @@
+/// `omarchy-wizard-blood setup`: the configurator's prompt flow, from the greeter through the
+/// disk confirm, on one terminal with no gum. Ported from wizard-rs `src/flow.rs`.
+///
+/// stdout gets the answers as shell assignments for `eval`, so bash keeps partitioning,
+/// firmware, try mode and writing user_configuration.json (`omarchy-wizard-blood emit`):
+///
+///   language keyboard keyboard_label keyboard_input_method keyboard_xkb_layout
+///   defer_provisioning timezone username password password_hash hostname
+///   disk install_target only_disk resume_stage
+///
+/// Exit: 0 done, 1 aborted (abort.* already printed), 75 switch to kmscon (answers so far
+/// printed, resume_stage=user; rerun with them exported and resume_stage=user), 76 try mode
+/// picked on the greeter.
+namespace wizard
+
+pub const KMSCON_SWITCH: u8 = 75
+pub const TRY: u8 = 76
+
+/// bash's `printf %q`, close enough for eval: single quotes unless plainly safe.
+pub fn shq(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() {
+        plain = plain && (std.text.is_ascii_alnum(s.byte(i)) || std.bytes.find_byte("_-./:+@,", 0, 8, s.byte(i)) < 8)
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+/// omarchy_kmscon_face
+pub fn kmscon_face(lang: str) -> str {
+    match lang {
+        "ja" => "Noto Sans Mono CJK JP",
+        "ko" => "Noto Sans Mono CJK KR",
+        "zh-TW" => "Noto Sans Mono CJK TC",
+        _ => "Noto Sans Mono CJK SC",
+    }
+}
+
+/// The first of `paths` that is a file, or "".
+priv fn first_file(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for p in paths {
+        if !p.is_empty() && is_file(p) { return p.clone() }
+    }
+    ""
+}
+
+/// What a program that ends well prints, trimmed; `fallback` when it fails or prints nothing.
+priv fn answer(c: std.sys.Command, fallback: str) -> str needs { std.sys.Process } {
+    if capture(c) is .Some(r) {
+        let s = std.text.trim(r.out)
+        if r.ok && !s.is_empty() { return s }
+    }
+    fallback.clone()
+}
+
+/// omarchy_keymap_xkb, from the shell library itself so the extras table stays single-sourced.
+priv fn keymap_xkb(omarchy: str, keymap: str) -> str needs { Machine } {
+    let lib = first_file([
+        env_or("KMSCON_LIB", ""),
+        "/usr/share/omarchy-iso/kmscon.sh",
+        "$omarchy/install/provisioning/kmscon.sh",
+    ])
+    if lib.is_empty() { return "us - - -" }
+    let script = "source \"$$1\" && omarchy_keymap_xkb \"$$2\""
+    // its status is not looked at, only what it printed
+    if capture(cmd("bash", ["-c", script, "_", lib, keymap.clone()])) is .Some(r) {
+        let s = std.text.trim(r.out)
+        if !s.is_empty() { return s }
+    }
+    "us - - -"
+}
+
+/// `cd $OMARCHY_ISO_SHARE && python -m orchestrator.region TZ || echo global`
+priv fn tz_region(share: str, tz: str) -> str needs { std.sys.Process } {
+    let c = cmd("python", ["-m", "orchestrator.region", tz.clone()])
+    c.cwd = share.clone()
+    answer(c, "global")
+}
+
+/// preset.json's strings that are not empty.
+priv fn preset_file(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if read_json(path) is .Some(v) {
+        if v is std.json.Value.Object { keys, .. } {
+            for i in 0..keys.len() {
+                let s = json_str(v, keys.get(i))
+                if !s.is_empty() { out.insert(keys.get(i).clone(), s) }
+            }
+        }
+    }
+    out
+}
+
+/// `[[ $(tty) == /dev/tty* ]]`: standard input is a virtual console, not kmscon's pty or a
+/// terminal emulator's. (The descriptor `term` opens is always named /dev/tty, so ask stdin.)
+priv fn is_console_tty() -> bool needs { std.sys.Fs } {
+    try {
+        let p = std.sys.Fs.read_link("/proc/self/fd/0")?
+        p.starts_with("/dev/tty") && p.len() > 8
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// loadkeys finds its console through its standard input.
+priv fn loadkeys(keymap: str) needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try {
+        let _ = std.sys.IoChild.wait(std.sys.spawn_io(cmd("loadkeys", ["-q", keymap.clone()]), opts)?)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// The command line's flags.
+pub struct Flags {
+    pub lang: str = "en",
+    pub i18n: str = "/usr/share/omarchy-iso/i18n",
+    pub logo: str = "/usr/share/omarchy/logo.txt",
+    pub lsblk: str = "",
+    pub uefi: str = "auto",
+    pub free: str = "auto",
+}
+
+/// The screens before the disk step; `prompts` walks them until the answers are complete.
+@derive(Copy, Eq)
+priv enum Stage {
+    Greeter,
+    Language,
+    Keyboard,
+    /// loadkeys, and the kmscon handoff (exit 75) when the language needs it
+    Console,
+    User,
+    Summary,
+}
+
+pub struct Setup {
+    f: Flags,
+    share: str,
+    omarchy: str,
+    iso: Catalog,
+    form: Catalog,
+    locales: Option<Vec<Locale>>,
+    presets: Map<str, str>,
+    /// language-defaults.json: `{"bg":{"keyboard":"Bulgarian","timezone":"Europe/Sofia"},…}`
+    defaults: Option<std.json.Value>,
+    layouts: Vec<Layout>,
+    a: Answers,
+    /// Where to install.
+    disk: str = "",
+    install_target: str = "",
+    /// the one candidate disk, picked without a list (the configurator's only_disk)
+    only_disk: bool = false,
+    /// Where a kmscon restart picks up.
+    resume_stage: str = "",
+    /// The timezones, once the lookups have been waited for, and the guess ("" without one).
+    zones: Option<(Vec<str>, str)> = .None,
+}
+
+/// An answer a kmscon restart carried over in the environment.
+priv fn carried(name: str, now: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? now.clone() }
+
+/// Everything read before the first screen: the presets, the answers a kmscon restart
+/// carried over, the catalogs and the lists.
+priv fn Setup.new(move f: Flags) -> Setup needs { Machine } {
+    let share = env_or("OMARCHY_ISO_SHARE", "/usr/share/omarchy-iso")
+    let omarchy = env_or("OMARCHY_PATH", "/usr/share/omarchy")
+    let presets = preset_file(env_or("PRESET_FILE", "$share/preset.json"))
+    let defaults = read_json(first_file([
+        "$share/language-defaults.json",
+        "$omarchy/install/provisioning/language-defaults.json",
+    ]))
+    let a = Answers { language: presets.lookup("language") ?? "en" }
+    if env_or("resume_stage", "") == "user" {
+        a.language = carried("language", a.language)
+        a.keyboard = carried("keyboard", "")
+        a.keyboard_label = carried("keyboard_label", "")
+        a.keyboard_input_method = carried("keyboard_input_method", "")
+        a.keyboard_xkb_layout = carried("keyboard_xkb_layout", "")
+        a.defer_provisioning = env_or("defer_provisioning", "") == "true"
+    }
+    let locales = read_locales(env_or("LANGUAGES_JSON", "$omarchy/default/i18n/locales.json"))
+    let s = Setup {
+        iso: Catalog { map: Map.new() },
+        form: Catalog { map: Map.new() },
+        locales,
+        presets,
+        defaults,
+        layouts: layouts(),
+        share,
+        omarchy,
+        f,
+        a,
+    }
+    s.load_language()
+    if s.presets.lookup("keyboard") is .Some(label) {
+        for l in s.layouts.clone() {
+            if l.label == label {
+                s.set_layout(l)
+                break
+            }
+        }
+    }
+    s
+}
+
+priv fn Setup.set_layout(mut s: Setup, l: Layout) {
+    s.a.keyboard_label = l.label.clone()
+    s.a.keyboard = l.keymap.clone()
+    s.a.keyboard_input_method = l.im.clone()
+    s.a.keyboard_xkb_layout = l.xkb.clone()
+}
+
+/// The answers as shell assignments, on stdout. Answers that can't be written are no answers: the
+/// caller must not see a 0.
+priv fn Setup.print(s: Setup) needs { Machine } fails { Exit } {
+    let rows = [
+        ("language", s.a.language.clone()),
+        ("keyboard", s.a.keyboard.clone()),
+        ("keyboard_label", s.a.keyboard_label.clone()),
+        ("keyboard_input_method", s.a.keyboard_input_method.clone()),
+        ("keyboard_xkb_layout", s.a.keyboard_xkb_layout.clone()),
+        ("defer_provisioning", "${s.a.defer_provisioning}"),
+        ("timezone", s.a.timezone.clone()),
+        ("username", s.a.username.clone()),
+        ("password", s.a.password.clone()),
+        ("password_hash", s.a.password_hash.clone()),
+        ("hostname", s.a.hostname.clone()),
+        ("disk", s.disk.clone()),
+        ("install_target", s.install_target.clone()),
+        ("only_disk", "${s.only_disk}"),
+        ("resume_stage", s.resume_stage.clone()),
+    ]
+    let out = ""
+    for r in rows { out.push("${r.0}=${shq(r.1)}\n") }
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("stdout: $kind")
+            fail Exit { code: 1 }
+        }
+    }
+}
+
+priv fn Setup.has_preset(s: Setup, key: str) -> bool { s.presets.contains(key) }
+
+priv fn Setup.translated(s: Setup) -> bool needs { Machine } { translated(s.f.i18n, s.a.language) }
+
+priv fn Setup.language_label(s: Setup) -> str needs { Machine } {
+    let native = s.translated()
+    if s.locales is .Some(l) { language_label(l, s.a.language, native) } else { s.a.language.clone() }
+}
+
+/// i18n_load + set_form_language: the ISO's catalog and the setup form's, which stays English
+/// where the installer is not translated.
+priv fn Setup.load_language(mut s: Setup) needs { Machine } {
+    let lang = if s.translated() { s.a.language.clone() } else { "en" }
+    s.iso = Catalog.iso(s.f.i18n, lang)
+    s.form = Catalog.form("${s.omarchy}/default/i18n", lang)
+}
+
+/// The chosen language's own default for `field`, or `fallback`.
+priv fn Setup.default_for(s: Setup, field: str, fallback: str) -> str {
+    if s.defaults is .Some(d) {
+        if d.get_view(s.a.language) is .Some(own) {
+            let v = json_str(own, field)
+            if !v.is_empty() { return v }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn Setup.intro(s: Setup) -> Vec<Say> { [Say { text: s.iso.t("keyboard.intro", []) }] }
+
+/// The welcome; true when the visitor picked try mode.
+priv fn Setup.greeter(s: Setup, mut ui: Ui) -> bool needs { Machine } fails { Stop } {
+    let arch = match std.os.host_cpu() { .Aarch64 => "aarch64", .X86_64 => "x86_64" }
+    let layer = env_or("TRY_LAYER", "/run/archiso/bootmnt/arch/$arch/omarchy-try.sfs")
+    let offered = std.sys.Fs.exists(layer) catch { std.sys.IoError { .. } => false }
+    let g = Greeter {
+        tagline: s.iso.t("greeter.tagline", []),
+        hint: s.iso.t("greeter.hint", []),
+        try_hint: if offered { .Some(s.iso.t("greeter.try", [])) } else { .None },
+    }
+    ui.greeter(mut g, env_or("OMARCHY_GREETER_READY_FILE", "/run/omarchy-iso/greeter-ready"))?
+}
+
+/// confirm_prepare_for_another_owner
+priv fn Setup.owner(s: Setup, mut ui: Ui) -> bool needs { Machine } {
+    let intro: Vec<Say> = [
+        Say { text: s.iso.t("owner.title", []) },
+        Say { text: s.iso.t("owner.detail", []), color: DIM },
+    ]
+    let c = Confirm.new(s.iso.t("owner.prompt", []), s.iso.t("owner.yes", []), s.iso.t("owner.no", []))
+    try {
+        ui.run(intro, mut c)?
+        c.val
+    } catch {
+        Stop.Back => false,
+        Stop.Sig => false,
+    }
+}
+
+/// language_form: Esc asks again; Ctrl+C offers deferring to another owner.
+priv fn Setup.language_form(mut s: Setup, mut ui: Ui) needs { Machine } {
+    let rows: Vec<Row> = if s.locales is .Some(l) {
+        language_rows(l, s.f.i18n, s.a.language)
+    } else {
+        return
+    }
+    loop {
+        let intro = s.intro()
+        intro.push(Say { text: s.iso.t("keyboard.anotherOwner", []), color: DIM })
+        let labels: Vec<str> = [r.label.clone() for r in rows]
+        let p = Filter.new(s.iso.t("language.header", []), "Filter...", labels, 10)
+        try {
+            ui.run(intro, mut p)?
+            s.a.language = rows[p.picked()].value.clone()
+            s.load_language()
+            return
+        } catch {
+            Stop.Back => {}
+            Stop.Sig => {
+                if s.owner(mut ui) {
+                    s.a.defer_provisioning = true
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// keyboard_form: false when Esc goes back; Ctrl+C asks again.
+priv fn Setup.keyboard_form(mut s: Setup, mut ui: Ui) -> bool needs { Machine } {
+    let want = if s.a.keyboard_label.is_empty() {
+        s.default_for("keyboard", DEFAULT_KEYBOARD)
+    } else {
+        s.a.keyboard_label.clone()
+    }
+    let cur: u64 = 0
+    for i in 0..s.layouts.len() {
+        if s.layouts[i].label == want {
+            cur = i
+            break
+        }
+    }
+    let intro = s.intro()
+    if !s.translated() && s.a.language != "en" {
+        intro.push(Say {
+            text: "The installer stays in English. Omarchy will be in ${s.language_label()} once installed.",
+            color: DIM,
+        })
+    }
+    loop {
+        let items: Vec<str> = [l.label.clone() for l in s.layouts]
+        let p = Choose.new(s.form.t("setupForm.keyboardHeader", []), items, cur, 10)
+        try {
+            ui.run(intro, mut p)?
+            s.set_layout(s.layouts[p.cur].clone())
+            return true
+        } catch {
+            Stop.Back => return false,
+            Stop.Sig => {}
+        }
+    }
+}
+
+/// The console takes the keyboard: loadkeys, and the kmscon handoff (the answers so far
+/// printed, exit 75) when its keymap or font must change.
+priv fn Setup.console(mut s: Setup, ui: Ui) needs { Machine } fails { Exit } {
+    if s.a.defer_provisioning { return }
+    if is_console_tty() { loadkeys(s.a.keyboard) }
+    if !kmscon_on() { return }
+    if keymap_xkb(s.omarchy, s.a.keyboard) != env_or("OMARCHY_KMSCON_XKB", "")
+        || kmscon_face(s.a.language) != env_or("OMARCHY_KMSCON_FACE", "") {
+        ui.leave()
+        s.resume_stage = "user"
+        s.print()?
+        fail Exit { code: KMSCON_SWITCH }
+    }
+}
+
+/// user_form: the timezone (unless preset), the username and the password; Esc steps back
+/// one prompt, and out of the form (Back) from the first.
+priv fn Setup.user_form(mut s: Setup, mut ui: Ui, mut look: Option<Lookups>) needs { Machine } fails { Stop } {
+    let first: u64 = 0
+    if s.presets.lookup("timezone") is .Some(tz) {
+        s.a.timezone = tz
+        first = 1
+    }
+    let i = first
+    while i < 3 {
+        try {
+            if i == 0 {
+                s.ask_timezone(mut ui, mut look)?
+            } else if i == 1 {
+                s.ask_username(mut ui)?
+            } else {
+                s.ask_password(mut ui)?
+            }
+            i += 1
+        } catch {
+            Stop.Back => {
+                if i == first { fail Stop.Back }
+                i -= 1
+            }
+            Stop.Sig => fail Stop.Sig,
+        }
+    }
+}
+
+priv fn Setup.ask_timezone(mut s: Setup, mut ui: Ui, mut look: Option<Lookups>) needs { Machine } fails { Stop } {
+    if s.zones.is_none() { s.zones = .Some(finish_lookups(mut look)) }
+    let guess = s.default_for("timezone", "UTC")
+    let zones: Vec<str> = []
+    if s.zones is .Some(z) {
+        if !z.1.is_empty() { guess = z.1.clone() }
+        zones = order_zones(z.0, guess)
+    }
+    if zones.is_empty() { zones.push("UTC") }
+    let p = Filter.new(
+        s.form.t("setupForm.timezoneHeader", []),
+        s.form.t("setupForm.timezonePlaceholder", []),
+        zones.clone(),
+        10,
+    )
+    ui.run(s.intro(), mut p)?
+    s.a.timezone = zones[p.picked()].clone()
+}
+
+/// Asked again, under a notice, until the name is a valid one.
+priv fn Setup.ask_username(mut s: Setup, mut ui: Ui) needs { Machine } fails { Stop } {
+    let intro = s.intro()
+    let p = Input.new(
+        s.form.t("setupForm.usernamePrompt", []),
+        s.form.t("setupForm.usernamePlaceholder", []),
+        false,
+    )
+    loop {
+        ui.run(intro, mut p)?
+        let why = match check_username(p.value()) {
+            .Fine => {
+                s.a.username = p.value()
+                return
+            }
+            .Invalid => "setupForm.usernameInvalid",
+            .Reserved => "setupForm.usernameReserved",
+        }
+        p.notice = s.form.t(why, [])
+    }
+}
+
+/// The password, typed twice; Esc on the second asks for the first again.
+priv fn Setup.ask_password(mut s: Setup, mut ui: Ui) needs { Machine } fails { Stop } {
+    let intro = s.intro()
+    let notice = ""
+    loop {
+        let p = Input.new(
+            s.form.t("setupForm.passwordPrompt", []),
+            s.form.t("setupForm.passwordPlaceholder", []),
+            true,
+        )
+        p.notice = std.mem.take(mut notice)
+        ui.run(intro, mut p)?
+        if p.value().is_empty() {
+            notice = s.form.t("setupForm.passwordBlank", [])
+            continue
+        }
+        let c = Input.new(
+            s.form.t("setupForm.confirmPrompt", []),
+            s.form.t("setupForm.confirmPlaceholder", []),
+            true,
+        )
+        try {
+            ui.run(intro, mut c)?
+            if c.value() == p.value() {
+                s.a.password = p.value()
+                return
+            }
+            notice = s.form.t("setupForm.passwordMismatch", [])
+        } catch {
+            Stop.Back => {}
+            Stop.Sig => fail Stop.Sig,
+        }
+    }
+}
+
+/// The review table; anything but "yes" sends the flow back to the language.
+priv fn Setup.summary(s: Setup, mut ui: Ui) -> bool needs { Machine } {
+    let rows: Vec<(str, str)> = [(s.iso.t("summary.field", []), s.iso.t("summary.value", []))]
+    if !s.has_preset("language") { rows.push((s.iso.t("summary.language", []), s.language_label())) }
+    if !s.has_preset("keyboard") {
+        let k = if s.a.keyboard_label.is_empty() { s.a.keyboard.clone() } else { s.a.keyboard_label.clone() }
+        rows.push((s.iso.t("summary.keyboard", []), k))
+    }
+    if !s.has_preset("timezone") { rows.push((s.iso.t("summary.timezone", []), s.a.timezone.clone())) }
+    let r = tz_region(s.share, s.a.timezone)
+    if r != "global" { rows.push((s.iso.t("summary.region", []), r)) }
+    rows.push((s.iso.t("summary.username", []), s.a.username.clone()))
+    let stars: u64 = 0
+    for _ in s.a.password.chars() { stars += 1 }
+    rows.push((s.iso.t("summary.password", []), repeat("*", stars)))
+    let c = Confirm.new(s.iso.t("summary.prompt", []), s.iso.t("common.yes", []), s.iso.t("common.change", []))
+    c.table = table_lines(rows)
+    try {
+        ui.run(s.intro(), mut c)?
+        c.val
+    } catch {
+        Stop.Back => false,
+        Stop.Sig => false,
+    }
+}
+
+/// keyboard_form, which ends in the console step; a preset keyboard is only loaded.
+priv fn Setup.keyboard_stage(s: Setup) -> Stage {
+    if s.a.defer_provisioning || s.has_preset("keyboard") { Stage.Console } else { Stage.Keyboard }
+}
+
+/// The screens before the disk step, until the answers are complete. Stop is the visitor
+/// giving up: Ctrl+C on the user form, or Esc with no screen to go back to.
+priv fn Setup.prompts(mut s: Setup, mut ui: Ui, mut look: Option<Lookups>) needs { Machine } fails { Stop, Exit } {
+    let oem = env_or("OMARCHY_OEM", "") == "1"
+    let ask_language = !oem && !s.has_preset("language") && s.locales.is_some()
+    let skip_summary = s.has_preset("language") && s.has_preset("keyboard") && s.has_preset("timezone")
+    let stage = if !env_or("resume_stage", "").is_empty() {
+        Stage.User
+    } else if !oem && env_or("OMARCHY_NO_GREETER", "") != "1" {
+        Stage.Greeter
+    } else {
+        Stage.Language
+    }
+    loop {
+        match stage {
+            // Ctrl+C: bash's greeter leaves ISIG on, so SIGINT ends the script with 130 and
+            // the screen as it was, without abort's message.
+            .Greeter => {
+                let just_try = s.greeter(mut ui) catch {
+                    Stop.Back => fail ui.quit(130, ""),
+                    Stop.Sig => fail ui.quit(130, ""),
+                }
+                if just_try { fail ui.quit(TRY, "") }
+                stage = Stage.Language
+            }
+            .Language => {
+                if ask_language { s.language_form(mut ui) }
+                stage = s.keyboard_stage()
+            }
+            // Esc goes back to the language picker; without one, the keyboard is asked again
+            .Keyboard => stage = if s.keyboard_form(mut ui) { Stage.Console } else { Stage.Language },
+            .Console => {
+                s.console(ui)?
+                stage = Stage.User
+            }
+            // Esc goes back to the keyboard, and through the console step again
+            .User => {
+                if s.a.defer_provisioning { return }
+                try {
+                    s.user_form(mut ui, mut look)?
+                    if skip_summary { return }
+                    stage = Stage.Summary
+                } catch {
+                    Stop.Back => stage = s.keyboard_stage(),
+                    Stop.Sig => fail Stop.Sig,
+                }
+            }
+            // Anything but "yes" on the summary, Ctrl+C too, is bash's "change": language,
+            // keyboard, then the user form again.
+            .Summary => {
+                if s.summary(mut ui) { return }
+                stage = Stage.Language
+            }
+        }
+    }
+}
+
+/// The answers nobody is asked for: a deferred install's placeholders, or the password's
+/// hash and the hostname.
+priv fn Setup.finish(mut s: Setup, ui: Ui) needs { Machine } fails { Exit } {
+    if s.a.defer_provisioning {
+        s.a = Answers {
+            language: s.a.language.clone(),
+            defer_provisioning: true,
+            keyboard: "us",
+            keyboard_input_method: "none",
+            timezone: s.presets.lookup("timezone") ?? "UTC",
+            hostname: HOSTNAME_DEFAULT,
+        }
+        return
+    }
+    if s.a.timezone.is_empty() { s.a.timezone = "UTC" }
+    let .Some(hash) = password_hash(s.a.password) else { fail ui.quit(1, "openssl passwd -6 failed") }
+    s.a.password_hash = hash
+    let hw = hardware_name(
+        env_or("OMARCHY_DMI_DIR", "/sys/class/dmi/id"),
+        env_or("OMARCHY_DEVICE_TREE_MODEL", "/proc/device-tree/model"),
+    )
+    s.a.hostname = generate_hostname(s.a.username, hw)
+}
+
+/// The disk step: the prototype's screens, on the same terminal.
+priv fn Setup.disk_step(mut s: Setup, mut ui: Ui) needs { Machine } fails { Stop, Exit } {
+    let found = disks(s.f.lsblk, s.iso) catch { NoDisks { why } => fail ui.abort(s.iso, why) }
+    let pick = Select {
+        t: s.iso.clone(),
+        disks: found,
+        uefi: s.f.uefi.clone(),
+        // a deferred install always takes the whole disk
+        free: if s.a.defer_provisioning { "no" } else { s.f.free.clone() },
+        language: s.a.language.clone(),
+    }
+    let got = pick.run(mut ui)?
+    s.disk = got.disk
+    s.install_target = got.target
+    s.only_disk = got.only
+}
+
+priv fn Setup.walk(mut s: Setup, mut ui: Ui, mut look: Option<Lookups>) needs { Machine } fails { Stop, Exit } {
+    s.prompts(mut ui, mut look)?
+    s.finish(ui)?
+    s.disk_step(mut ui)?
+}
+
+/// The lookups' answers; nothing when they were already taken.
+priv fn finish_lookups(mut look: Option<Lookups>) -> (Vec<str>, str) needs { Machine } {
+    let taken = move look
+    look = .None
+    match move taken {
+        .Some(l) => Lookups.finish(move l),
+        .None => ([], ""),
+    }
+}
+
+pub fn setup_main(move f: Flags) -> u8 needs { Machine } {
+    let logo = load_logo(f.logo) catch { Exit { code } => return code }
+    let s = Setup.new(move f)
+    let look: Option<Lookups> = .Some(Lookups.start(!s.has_preset("timezone")))
+    let code: u8 = try {
+        let ui = Ui.open(logo)?
+        try {
+            s.walk(mut ui, mut look)?
+            ui.leave()
+            s.print()?
+            0
+        } catch {
+            // every prompt's Ctrl+C, an Esc with nothing to go back to, a "No" to the only disk
+            Stop.Back => ui.abort(s.iso, s.iso.t("abort.default", [])).code,
+            Stop.Sig => ui.abort(s.iso, s.iso.t("abort.default", [])).code,
+            Exit { code } => code,
+        }
+    } catch {
+        Exit { code } => code,
+    }
+    match move look {
+        .Some(l) => Lookups.drop(move l),
+        .None => {}
+    }
+    code
+}
+
+// ---------------------------------------------------------------- tests
+
+test "shell quoting" {
+    assert shq("Europe/Oslo") == "Europe/Oslo"
+    assert shq("") == "''"
+    assert shq("English (US)") == "'English (US)'"
+    assert shq("it's") == r"'it'\''s'"
+    assert shq(r"$6$salt$h") == r"'$6$salt$h'"
+    assert shq("ø") == "'ø'"
+}
+
+test "kmscon's faces" {
+    assert kmscon_face("ja") == "Noto Sans Mono CJK JP"
+    assert kmscon_face("en") == "Noto Sans Mono CJK SC"
+}

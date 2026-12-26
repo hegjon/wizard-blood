@@ -1,0 +1,541 @@
+/// The terminal the prompts are drawn on: cells, keys, and giving it back however the wizard ends.
+/// Ported from wizard-rs `src/term.rs`, with the parts of ratatui and crossterm it used.
+///
+/// The screens are drawn on the main screen, from a cleared one, as the configurator's
+/// draw_screen and gum do; not on the alternate screen, which would take the last screen away
+/// with it. What the wizard leaves on screen stays there, and what is printed next follows it.
+///
+/// Drawing goes to /dev/tty, so `r=$(prog)` captures only the answer. Nothing here sends a
+/// terminal query (no OSC 11, no DA1), so nothing waits on a console that does not answer.
+namespace wizard
+
+/// What the wizard needs from the machine.
+pub bundle Machine = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Tty.Live, std.os.Libc,
+    std.os.ExitCleanup,
+}
+
+// ---------------------------------------------------------------- styled text
+
+@derive(Copy, Eq)
+pub enum Color {
+    Reset,
+    Idx { n: u8 },
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub fg: Color = Color.Reset,
+    pub bg: Color = Color.Reset,
+    pub bold: bool = false,
+    pub reversed: bool = false,
+}
+
+pub const PLAIN: Style = Style {}
+
+pub fn fg(c: Color) -> Style { Style { fg: c } }
+
+pub struct Span {
+    pub text: str,
+    pub style: Style = PLAIN,
+}
+
+pub struct Line {
+    pub spans: Vec<Span>,
+}
+
+pub fn Line.raw(text: str) -> Line { Line.styled(text, PLAIN) }
+
+pub fn Line.styled(text: str, style: Style) -> Line {
+    Line { spans: [Span { text: text.clone(), style }] }
+}
+
+// ---------------------------------------------------------------- frame
+
+/// Part of the screen, in 0-based cells.
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+pub fn Rect.bottom(r: Rect) -> u64 { r.y + r.h }
+
+/// `a - b`, or 0 below it.
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// One cell: a grapheme, or "" for the right half of a wide one.
+priv struct Cell {
+    sym: str,
+    style: Style,
+}
+
+/// One screenful being drawn.
+pub struct Frame {
+    pub w: u64,
+    pub h: u64,
+    priv cells: Vec<Cell>,
+    /// A blinking text cursor is in its shown half.
+    pub cursor: bool = true,
+}
+
+pub fn Frame.new(w: u64, h: u64) -> Frame {
+    let cells: Vec<Cell> = Vec.with_capacity(w * h)
+    for _ in 0..w * h { cells.push(Cell { sym: " ", style: PLAIN }) }
+    Frame { w, h, cells }
+}
+
+pub fn Frame.area(f: Frame) -> Rect { Rect { x: 0, y: 0, w: f.w, h: f.h } }
+
+/// Draws `line` on row `y` from `x`, cut at `w` columns (and at the screen's edge).
+pub fn Frame.line(mut f: Frame, x: u64, y: u64, w: u64, line: Line) {
+    if y >= f.h { return }
+    let end = std.num.min(x + w, f.w)
+    let at = x
+    for sp in line.spans {
+        let i: u64 = 0
+        while i < sp.text.len() {
+            let c = std.text.cluster_in(sp.text, i, sp.text.len())
+            if c.width > 0 {
+                if at + c.width > end { return }
+                let row = y * f.w
+                f.cells[row + at] = Cell { sym: "${sp.text[i..c.end]}", style: sp.style }
+                for k in 1..c.width { f.cells[row + at + k] = Cell { sym: "", style: sp.style } }
+                at += c.width
+            }
+            i = c.end
+        }
+    }
+}
+
+/// Draws `lines` from the top of `a`, cut at its edges.
+pub fn Frame.lines(mut f: Frame, a: Rect, lines: Vec<Line>) {
+    for i in 0..std.num.min(lines.len(), a.h) { f.line(a.x, a.y + i, a.w, lines[i]) }
+}
+
+/// The row under the last one with anything drawn on it.
+pub fn Frame.used_rows(f: Frame) -> u64 {
+    let i = f.cells.len()
+    while i > 0 {
+        let c = f.cells.view_of()[i - 1]
+        if c.sym != " " || c.style.bg != Color.Reset { return (i - 1) / f.w + 1 }
+        i -= 1
+    }
+    0
+}
+
+/// A row's text, for the tests.
+pub fn Frame.text(f: Frame, y: u64) -> str {
+    let s = ""
+    for x in 0..f.w { s.push(f.cells[y * f.w + x].sym) }
+    s
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, c: Color, base: u64) {
+    match c {
+        .Reset => {}
+        .Idx { n } => out.push_str(";${base};5;${n}"),
+        .Rgb { r, g, b } => out.push_str(";${base};2;${r};${g};${b}"),
+    }
+}
+
+priv fn push_style(mut out: std.bytes.Bytes, s: Style) {
+    out.push_str("\x1b[0")
+    if s.bold { out.push_str(";1") }
+    if s.reversed { out.push_str(";7") }
+    push_color(mut out, s.fg, 38)
+    push_color(mut out, s.bg, 48)
+    out.push_byte('m')
+}
+
+/// The bytes that turn a screen showing `was` into `now`.
+priv fn diff(was: Frame, now: Frame) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let style = PLAIN
+    for y in 0..now.h {
+        // the column the terminal's cursor is on, when it is on this row
+        let pen: Option<u64> = .None
+        for x in 0..now.w {
+            let i = y * now.w + x
+            let same = was.cells[i].sym == now.cells[i].sym && was.cells[i].style == now.cells[i].style
+            if same || now.cells[i].sym.is_empty() { continue }
+            if pen != .Some(x) { out.push_str("\x1b[${y + 1};${x + 1}H") }
+            if now.cells[i].style != style {
+                style = now.cells[i].style
+                push_style(mut out, style)
+            }
+            out.push_str(now.cells[i].sym)
+            pen = .Some(x + std.text.str_width(now.cells[i].sym))
+        }
+    }
+    if style != PLAIN { out.push_str("\x1b[0m") }
+    out
+}
+
+// ---------------------------------------------------------------- keys
+
+@derive(Copy, Eq)
+pub enum Code {
+    Char { c: u32 },
+    Enter,
+    Esc,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    BackTab,
+    /// A key no prompt uses.
+    Other,
+}
+
+@derive(Copy, Eq)
+pub struct Key {
+    pub code: Code,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+}
+
+/// Whether `k` is Ctrl and the letter `c`.
+pub fn Key.is_ctrl(k: Key, c: u32) -> bool { k.ctrl && k.code == Code.Char(c) }
+
+/// The character a key types: no Ctrl or Alt held.
+pub fn Key.typed(k: Key) -> Option<u32> {
+    if k.ctrl || k.alt { return .None }
+    if k.code is .Char(c) { .Some(c) } else { .None }
+}
+
+/// What the bytes read so far are.
+priv enum Parsed {
+    Got { key: Key },
+    /// The start of a longer sequence.
+    More,
+    /// Nothing known: dropped.
+    Bad,
+}
+
+priv fn got(code: Code) -> Parsed { Parsed.Got { key: Key { code } } }
+
+/// crossterm's parse_event: `more` says further bytes came in the same read, which tells the
+/// Esc key from a sequence.
+priv fn parse_event(b: [u8], more: bool) -> Parsed {
+    let c = b[0]
+    if c == 0x1b {
+        if b.len() == 1 { return if more { Parsed.More } else { got(Code.Esc) } }
+        if b[1] == 'O' {
+            if b.len() == 2 { return Parsed.More }
+            return arrow(b[2], 1)
+        }
+        if b[1] == '[' { return parse_csi(b) }
+        if b[1] == 0x1b { return got(Code.Esc) }
+        return match parse_event(b[1..], more) {
+            .Got { key } => Parsed.Got { key: Key { alt: true, ..key } },
+            .More => Parsed.More,
+            .Bad => Parsed.Bad,
+        }
+    }
+    if c == '\r' { return got(Code.Enter) }
+    if c == '\t' { return got(Code.Tab) }
+    if c == 0x7f { return got(Code.Backspace) }
+    if c == 0 { return Parsed.Got { key: Key { code: Code.Char(' '), ctrl: true } } }
+    if c <= 0x1a { return Parsed.Got { key: Key { code: Code.Char(c.to_u32() + 0x60), ctrl: true } } }
+    if c < 0x20 { return Parsed.Got { key: Key { code: Code.Char(c.to_u32() - 0x1c + '4'), ctrl: true } } }
+    if c < 0x80 { return got(Code.Char(c.to_u32())) }
+    let need: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { return Parsed.Bad }
+    if b.len() < need { return Parsed.More }
+    try {
+        got(Code.Char(std.text.decode_char(std.text.from_utf8_slice(b)?, 0).c))
+    } catch {
+        std.Malformed { .. } => Parsed.Bad,
+    }
+}
+
+/// The cursor keys' final letter with xterm's modifier number (1 for none).
+priv fn arrow(last: u8, mods: u64) -> Parsed {
+    let code = match last {
+        'A' => Code.Up,
+        'B' => Code.Down,
+        'C' => Code.Right,
+        'D' => Code.Left,
+        'H' => Code.Home,
+        'F' => Code.End,
+        'P' | 'Q' | 'R' | 'S' => Code.Other,
+        _ => return Parsed.Bad,
+    }
+    with_mods(code, mods)
+}
+
+/// xterm's modifier number is one more than its bits: Shift 1, Alt 2, Ctrl 4.
+priv fn with_mods(code: Code, mods: u64) -> Parsed {
+    let bits = less(mods, 1)
+    Parsed.Got { key: Key { code, ctrl: bits & 4 != 0, alt: bits & 2 != 0 } }
+}
+
+priv fn parse_csi(b: [u8]) -> Parsed {
+    if b.len() == 2 { return Parsed.More }
+    let c = b[2]
+    if c == '[' {
+        // the Linux console's F1 to F5
+        if b.len() == 3 { return Parsed.More }
+        return if b[3] >= 'A' && b[3] <= 'E' { got(Code.Other) } else { Parsed.Bad }
+    }
+    if c == 'Z' { return got(Code.BackTab) }
+    if (c < '0' || c > '9') && c != ';' && c != '<' && c != '?' { return arrow(c, 1) }
+    let last = b[b.len() - 1]
+    if b.len() == 3 || last < 64 || last > 126 { return Parsed.More }
+    if c == '<' || c == '?' { return got(Code.Other) }
+    // up to two numbers, then the final byte
+    let nums: [u64; 2] = [0, 1]
+    let n: u64 = 0
+    for i in 2..b.len() - 1 {
+        if b[i] == ';' {
+            n += 1
+            if n < 2 { nums[n] = 0 }
+        } else if b[i] >= '0' && b[i] <= '9' {
+            if n < 2 && nums[n] < 1000 { nums[n] = nums[n] * 10 + (b[i] - '0').to_u64() }
+        } else if b[i] != ':' {
+            return Parsed.Bad
+        }
+    }
+    if last != '~' { return arrow(last, if n == 0 { nums[0] } else { nums[1] }) }
+    let code = match nums[0] {
+        1 | 7 => Code.Home,
+        3 => Code.Delete,
+        4 | 8 => Code.End,
+        5 => Code.PageUp,
+        6 => Code.PageDown,
+        _ => Code.Other,
+    }
+    with_mods(code, nums[1])
+}
+
+/// The keys in `chunk`, one read's bytes, after `pending`, which keeps an unfinished sequence.
+priv fn parse_keys(mut pending: Vec<u8>, chunk: [u8], mut keys: Vec<Key>) {
+    for i in 0..chunk.len() {
+        pending.push(chunk[i])
+        match parse_event(pending, i + 1 < chunk.len()) {
+            .Got { key } => {
+                keys.push(key)
+                pending.clear()
+            }
+            .More => {}
+            .Bad => pending.clear(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tty
+
+/// For a wizard that is killed or traps: the cursor back, under the screen.
+const GIVE_BACK: str = "\x1b[0m\x1b[?25h\x1b[999;1H\n"
+/// How often the size is looked at while waiting for a key.
+const SIZE_MS: i32 = 100
+const TCGETS: u64 = 0x5401
+const TCSETS: u64 = 0x5402
+
+pub enum Event {
+    Key { key: Key },
+    Resize,
+    /// Nothing within the time asked for.
+    Tick,
+    /// The tty went away.
+    Gone,
+}
+
+pub struct Term {
+    /// /dev/tty, held for as long as the program runs.
+    priv out: i32,
+    /// Where keys come from: stdin when that is a terminal, else /dev/tty.
+    priv input: i32,
+    priv cooked: std.sys.TtyMode,
+    priv shown: Frame,
+    priv pending: Vec<u8>,
+    /// Keys read and not yet taken, the next one last.
+    priv keys: Vec<Key>,
+}
+
+priv fn borrowed_mode(fd: i32) -> std.sys.TtyMode needs { std.sys.Tty } fails { std.sys.IoError } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Tty.raw_mode(f)?
+}
+
+/// Takes the terminal: raw, its cursor hidden, cleared.
+pub fn Term.open() -> Term needs { Machine } fails { std.sys.IoError } {
+    let out = std.os.into_raw(std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?)
+    let input: i32 = if std.sys.Stdio.is_tty(0) { 0 } else { out }
+    // a killed wizard must not leave the console raw and without a cursor
+    let _ = std.os.ExitCleanup.register(out, GIVE_BACK, out, 1) catch { std.os.Errno { code } => code }
+    let cooked = borrowed_mode(input)?
+    let t = Term { out, input, cooked, shown: Frame.new(0, 0), pending: [], keys: [] }
+    t.write("\x1b[?25l\x1b[1;1H\x1b[2J")
+    t
+}
+
+/// Writes all of `s`; a tty that went away is noticed at the next read.
+pub fn Term.write(t: Term, s: [u8]) needs { Machine } {
+    std.os.write_raw_all(t.out, s) catch { std.os.Errno { .. } => {} }
+}
+
+/// The size in columns and rows; 80 by 24 for a terminal that does not say.
+pub fn Term.size(t: Term) -> (u64, u64) needs { Machine } {
+    let ws = std.os.term_winsize(t.out) catch {
+        std.os.Errno { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 },
+    }
+    if ws.rows == 0 || ws.cols == 0 { (80, 24) } else { (ws.cols.to_u64(), ws.rows.to_u64()) }
+}
+
+/// An empty frame of the terminal's size.
+pub fn Term.frame(t: Term) -> Frame needs { Machine } {
+    let (w, h) = t.size()
+    Frame.new(w, h)
+}
+
+/// Shows `f`, writing only the cells that changed.
+pub fn Term.draw(mut t: Term, move f: Frame) needs { Machine } {
+    if f.w != t.shown.w || f.h != t.shown.h {
+        t.write("\x1b[0m\x1b[2J")
+        t.shown = Frame.new(f.w, f.h)
+    }
+    let bytes = diff(t.shown, f)
+    if bytes.len() > 0 { t.write(bytes) }
+    t.shown = f
+}
+
+/// Clears the screen, whatever was drawn on it behind this program's back.
+pub fn Term.clear(mut t: Term) needs { Machine } {
+    t.write("\x1b[0m\x1b[H\x1b[2J")
+    t.shown = Frame.new(t.shown.w, t.shown.h)
+}
+
+/// Undoes `open`: cooked mode and the cursor back, at the start of `row` with the screen
+/// erased from there down. A screen that is full to the last row scrolls up a line instead.
+pub fn Term.leave(t: Term, row: u64) needs { Machine } {
+    let f = std.os.from_raw(t.input)
+    std.sys.Tty.restore(f, t.cooked) catch { std.sys.IoError { .. } => {} }
+    let _ = std.os.into_raw(move f)
+    let (_, rows) = t.size()
+    if row < rows {
+        t.write("\x1b[${row + 1};1H\x1b[J\x1b[?25h")
+    } else {
+        t.write("\x1b[${rows};1H\n\x1b[?25h")
+    }
+    let _ = std.os.ExitCleanup.clear()
+}
+
+/// Output processing with newline to CR-LF on the tty, or off again.
+pub fn Term.onlcr(t: Term, on: bool) needs { Machine } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    try {
+        let _ = std.os.Libc.ioctl(t.out, TCGETS, mut v)?
+        // c_oflag is the second word: OPOST 1, ONLCR 4
+        let oflag = v.load_u32_le(4)
+        v.put_u32_le(4, if on { oflag | 5 } else { oflag & ~1 })
+        let _ = std.os.Libc.ioctl(t.out, TCSETS, mut v)?
+    } catch {
+        std.os.Errno { .. } => {}
+    }
+}
+
+/// The next key, a change of the terminal's size, or `Tick` after `ms` milliseconds (never for
+/// a negative one).
+pub fn Term.event(mut t: Term, ms: i32) -> Event needs { Machine } {
+    let waited: i32 = 0
+    loop {
+        if (try t.keys.pop()).ok() is .Some(key) { return Event.Key { key } }
+        let (w, h) = t.size()
+        if w != t.shown.w || h != t.shown.h { return Event.Resize }
+        if ms >= 0 && waited >= ms { return Event.Tick }
+        let step = if ms >= 0 { std.num.min(SIZE_MS, ms - waited) } else { SIZE_MS }
+        let fds = std.os.poll_batch(t.input, std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), step) catch {
+            std.os.Errno { code } if code == std.os.EINTR => 0,
+            std.os.Errno { .. } => return Event.Gone,
+        }
+        if ready == 0 {
+            waited += step
+            continue
+        }
+        let buf: [u8; 1024] = [0; 1024]
+        let n = std.os.Libc.read(t.input, mut buf) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            std.os.Errno { .. } => return Event.Gone,
+        }
+        if n <= 0 { return Event.Gone }
+        let keys: Vec<Key> = []
+        parse_keys(mut t.pending, buf[0..n.to_u64()], mut keys)
+        keys.reverse()
+        t.keys = keys
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn keys_of(chunks: Vec<str>) -> Vec<Key> {
+    let pending: Vec<u8> = []
+    let keys: Vec<Key> = []
+    for c in chunks { parse_keys(mut pending, c, mut keys) }
+    keys
+}
+
+priv fn one_key(s: str) -> Key { keys_of([s.clone()])[0] }
+
+test "keys parse as crossterm's" {
+    assert one_key("a") == Key { code: Code.Char('a') }
+    assert one_key("ø") == Key { code: Code.Char(0xf8) }
+    assert one_key("\r") == Key { code: Code.Enter }
+    assert one_key("\n") == Key { code: Code.Char('j'), ctrl: true }
+    assert one_key("\x08") == Key { code: Code.Char('h'), ctrl: true }
+    assert one_key("\x7f") == Key { code: Code.Backspace }
+    assert one_key("\x1b") == Key { code: Code.Esc }
+    assert one_key("\x1bb") == Key { code: Code.Char('b'), alt: true }
+    assert one_key("\x1b\x7f") == Key { code: Code.Backspace, alt: true }
+    assert one_key("\x1b[A") == Key { code: Code.Up }
+    assert one_key("\x1bOB") == Key { code: Code.Down }
+    assert one_key("\x1b[1;5D") == Key { code: Code.Left, ctrl: true }
+    assert one_key("\x1b[3~") == Key { code: Code.Delete }
+    assert one_key("\x1b[3;3~") == Key { code: Code.Delete, alt: true }
+    assert one_key("\x1b[1~") == Key { code: Code.Home }
+    assert one_key("\x1b[Z") == Key { code: Code.BackTab }
+    assert one_key("\x1b[[A") == Key { code: Code.Other }
+}
+
+test "sequences split over reads are kept, and Esc alone is a key" {
+    assert keys_of(["\x1b[", "A", "x"]) == [Key { code: Code.Up }, Key { code: Code.Char('x') }]
+    let pending: Vec<u8> = []
+    let keys: Vec<Key> = []
+    parse_keys(mut pending, b"\xc3", mut keys)
+    assert keys.is_empty()
+    parse_keys(mut pending, b"\xb8", mut keys)
+    assert keys == [Key { code: Code.Char(0xf8) }]
+    assert keys_of(["\x1b", "x"]) == [Key { code: Code.Esc }, Key { code: Code.Char('x') }]
+}
+
+test "a frame cuts lines at its area and keeps wide characters whole" {
+    let f = Frame.new(6, 2)
+    f.line(1, 0, 4, Line.raw("abcdef"))
+    f.line(0, 1, 6, Line.raw("a한국어"))
+    assert f.text(0) == " abcd "
+    assert f.text(1) == "a한국 "
+    assert f.used_rows() == 2
+}
+
+test "drawing writes only what changed" {
+    let a = Frame.new(10, 2)
+    a.line(0, 0, 10, Line.raw("hello"))
+    let b = Frame.new(10, 2)
+    b.line(0, 0, 10, Line.raw("hallo"))
+    assert diff(a, b).to_str()? == "\x1b[1;2Ha"
+    let c = Frame.new(10, 2)
+    c.line(0, 0, 10, Line.styled("hello", fg(Color.Idx(2))))
+    assert diff(a, c).to_str()? == "\x1b[1;1H\x1b[0;38;5;2mhello\x1b[0m"
+}

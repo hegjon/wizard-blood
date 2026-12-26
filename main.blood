@@ -1,0 +1,93 @@
+/// omarchy-wizard-blood: the configurator's disk screens (disk_form, install_mode_form,
+/// confirm_disk_overwrite / select_installation) as one Blood program; `setup` (flow.blood) is
+/// the whole prompt flow in front of them, `emit` (emit.blood) the two JSON files after it.
+///
+/// A drop-in twin of ~/Work/wizard-rs's omarchy-wizard-rs: same flags, same i18n/<code>.json
+/// catalogs, same screens and keys, same output contract:
+///   stdout: {"disk":"/dev/sda","install_target":"full_disk"}   (only on success)
+///   exit:   0 chosen, 1 abort (prints abort.default to stderr), 130 Ctrl+C
+///
+/// Drawing goes to /dev/tty (as gum's UI goes), so `r=$(prog)` captures only the answer. No gum,
+/// and no terminal query (no OSC 11, no DA1), so nothing waits on a console that does not answer.
+namespace wizard
+
+const USAGE: str = "usage: omarchy-wizard-blood [-lang en] [-i18n DIR] [-logo FILE] [-lsblk FIXTURE.json] [-uefi auto|yes|no] [-free auto|yes|no]"
+
+/// The flags from `args`: `-name value` or `-name=value`, with any number of dashes.
+priv fn flags(args: [str]) -> Flags needs { std.sys.Stdio } fails { Exit } {
+    let f = Flags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: view str = args[i]
+        i += 1
+        let from: u64 = 0
+        while from < arg.len() && arg.byte(from) == '-' { from += 1 }
+        let eq = arg.find("=") ?? arg.len()
+        let name = if from <= eq { "${arg[from..eq]}" } else { "" }
+        let known = " lang i18n logo lsblk uefi free ".contains(" $name ")
+        if from == 0 || name.is_empty() || !known {
+            std.sys.Stdio.eprintln(USAGE)
+            fail Exit { code: 2 }
+        }
+        let value = ""
+        if eq < arg.len() {
+            value = "${arg[eq + 1..]}"
+        } else if i < args.len() {
+            value = args[i].clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("flag needs an argument: -$name")
+            fail Exit { code: 2 }
+        }
+        match name {
+            "lang" => f.lang = value,
+            "i18n" => f.i18n = value,
+            "logo" => f.logo = value,
+            "lsblk" => f.lsblk = value,
+            "uefi" => f.uefi = value,
+            _ => f.free = value,
+        }
+    }
+    f
+}
+
+/// The disk screens alone.
+priv fn disk_main(f: Flags) needs { Machine } fails { Exit } {
+    let t = Catalog.iso(f.i18n, f.lang)
+    let logo = load_logo(f.logo)?
+    let found = disks(f.lsblk, t) catch {
+        NoDisks { why } => {
+            std.sys.Stdio.eprintln(why)
+            fail Exit { code: 1 }
+        }
+    }
+    let ui = Ui.open(logo)?
+    let pick = Select { t: t.clone(), disks: found, uefi: f.uefi.clone(), free: f.free.clone(), language: "" }
+    let got = pick.run(mut ui) catch {
+        Stop.Back => fail ui.quit(1, t.t("abort.default", [])),
+        Stop.Sig => fail ui.quit(130, ""),
+    }
+    ui.leave()
+    let out = "{\"disk\":${jq_rsa(got.disk)},\"install_target\":${jq_rsa(got.target)}}\n"
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => fail Exit { code: 1 } }
+}
+
+pub fn main() -> u8 needs { Machine } {
+    let args = std.os.args()
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    if first == "emit" { return emit_main(if args.len() > 1 { args[1].clone() } else { "" }) }
+    try {
+        if first == "setup" { return setup_main(flags(args[1..])?) }
+        disk_main(flags(args[0..])?)?
+        0
+    } catch {
+        Exit { code } => code,
+    }
+}
+
+test "the command line" {
+    provide { std.sys.SystemStdio } {
+        let f = flags(["-lang", "nb", "--uefi=yes", "-lsblk", "a=b"])?
+        assert f.lang == "nb" && f.uefi == "yes" && f.lsblk == "a=b" && f.free == "auto"
+    }
+}

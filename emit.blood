@@ -1,0 +1,317 @@
+/// user_configuration.json and user_credentials.json, byte for byte as the configurator writes
+/// them. Ported from wizard-rs `src/emit.rs`.
+///
+/// The JSON is not rebuilt by hand: templates/*.in are the configurator's own heredocs, and
+/// `expand` does what bash does to an unquoted heredoc that holds no backslash, backtick or $( ):
+/// `$name` and `${name:-default}` replaced, values not rescanned. tests/emit-vs-bash.sh runs the
+/// bash functions and this side by side and diffs them.
+namespace wizard
+
+pub const MIB: i64 = 1_048_576
+pub const GIB: i64 = 1_073_741_824
+
+/// The answers the prompts collect, under the configurator's variable names.
+pub struct Answers {
+    pub language: str = "",
+    pub keyboard: str = "",
+    pub keyboard_label: str = "",
+    pub keyboard_input_method: str = "",
+    pub keyboard_xkb_layout: str = "",
+    pub defer_provisioning: bool = false,
+    pub timezone: str = "",
+    pub username: str = "",
+    pub password: str = "",
+    pub password_hash: str = "",
+    pub hostname: str = "",
+}
+
+/// What the ISO build decides: detect_kernel, iso_arch, the package names.
+pub struct Build {
+    pub kernel: str,
+    pub arch: str,
+    pub settings_package: str,
+    pub runtime_package: str,
+}
+
+/// run_partition_decide's plan for a free-space install.
+@derive(Copy)
+pub struct FreePlan {
+    pub needs_mklabel: bool = false,
+    pub efi_start_b: i64 = 0,
+    pub efi_end_b: i64 = 0,
+    pub root_start_b: i64 = 0,
+    pub root_end_b: i64 = 0,
+}
+
+pub enum Target {
+    /// Disk size in bytes (`lsblk -bdno SIZE`).
+    FullDisk { disk: str, size: i64 },
+    FreeSpace { disk: str, plan: FreePlan },
+}
+
+pub struct EmitError {
+    pub why: str,
+}
+
+priv fn ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn need(vars: Map<str, str>, name: str) -> str fails { EmitError } {
+    if vars.lookup(name) is .Some(v) { v } else { fail EmitError { why: "template variable $name unset" } }
+}
+
+/// bash's expansion of an unquoted heredoc body without \, ` or $( ).
+pub fn expand(tpl: str, vars: Map<str, str>) -> str fails { EmitError } {
+    let out = ""
+    let at: u64 = 0
+    while at < tpl.len() {
+        let hit = tpl.find_from("$$", at) ?? tpl.len()
+        out.push(tpl[at..hit])
+        if hit == tpl.len() { break }
+        at = hit + 1
+        if at < tpl.len() && tpl.byte(at) == '{' {
+            let end = tpl.find_from("}", at) ?? tpl.len()
+            if end == tpl.len() { fail EmitError { why: "unclosed $${" } }
+            let body: view str = tpl[at + 1..end]
+            let cut = body.find(":-") ?? body.len()
+            let v = need(vars, body[..cut])?
+            if v.is_empty() && cut < body.len() { out.push(body[cut + 2..]) } else { out.push(v) }
+            at = end + 1
+        } else {
+            let end = at
+            while end < tpl.len() && ident_byte(tpl.byte(end)) { end += 1 }
+            if end == at { out.push("$$") } else { out.push(need(vars, tpl[at..end])?) }
+            at = end
+        }
+    }
+    out
+}
+
+priv fn push_u16_escape(mut o: str, u: u32) {
+    o.push("\\u")
+    std.text.push_hex_u64(mut o, u.to_u64(), 4)
+}
+
+/// `echo -n "$s" | jq -Rsa`: a JSON string with everything outside printable ASCII escaped.
+/// echo takes a lone "-n", "-e", "-neE"... as its options and prints nothing; so does this.
+pub fn jq_rsa(s: str) -> str {
+    let o = "\""
+    if !echo_option(s) {
+        for c in s.chars() {
+            if c == '"' {
+                o.push("\\\"")
+            } else if c == '\\' {
+                o.push("\\\\")
+            } else if c == 8 {
+                o.push("\\b")
+            } else if c == '\t' {
+                o.push("\\t")
+            } else if c == '\n' {
+                o.push("\\n")
+            } else if c == 12 {
+                o.push("\\f")
+            } else if c == '\r' {
+                o.push("\\r")
+            } else if c >= 0x10000 {
+                push_u16_escape(mut o, 0xd800 + ((c - 0x10000) >> 10))
+                push_u16_escape(mut o, 0xdc00 + ((c - 0x10000) & 0x3ff))
+            } else if c < 0x20 || c >= 0x7f {
+                push_u16_escape(mut o, c)
+            } else {
+                std.text.push_char(mut o, c)
+            }
+        }
+    }
+    o.push("\"")
+    o
+}
+
+priv fn echo_option(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '-' { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b != 'n' && b != 'e' && b != 'E' { return false }
+    }
+    true
+}
+
+priv fn custom_servers(arch: str) -> str {
+    if arch == "aarch64" {
+        r#"            {"url": "https://arm-mirror.omarchy.org/$arch/$repo"}"#
+    } else {
+        r#"            {"url": "https://mirror.omarchy.org/$repo/os/$arch"},
+            {"url": "https://mirror.rackspace.com/archlinux/$repo/os/$arch"},
+            {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}"#
+    }
+}
+
+pub fn user_configuration(a: Answers, b: Build, t: Target) -> str fails { EmitError } {
+    let v: Map<str, str> = Map.new()
+    v.insert("keyboard_input_method", a.keyboard_input_method.clone())
+    v.insert("keyboard_xkb_layout", a.keyboard_xkb_layout.clone())
+    v.insert("language", a.language.clone())
+    v.insert("defer_provisioning", "${a.defer_provisioning}")
+    v.insert("limine_efi_binary", if b.arch == "aarch64" { "limine_aa64.efi" } else { "limine_x64.efi" })
+    v.insert("kernel_choice", b.kernel.clone())
+    v.insert("hostname", a.hostname.clone())
+    v.insert("timezone", a.timezone.clone())
+    v.insert("keyboard", a.keyboard.clone())
+    v.insert("archinstall_custom_servers", custom_servers(b.arch))
+    v.insert("OMARCHY_SETTINGS_PACKAGE", b.settings_package.clone())
+    v.insert("OMARCHY_RUNTIME_PACKAGE", b.runtime_package.clone())
+    match t {
+        .FullDisk { disk, size } => {
+            let boot_size = 2 * GIB
+            let main_start = boot_size + MIB
+            let main_size = size / MIB * MIB - main_start - MIB
+            let line = if a.defer_provisioning {
+                ""
+            } else {
+                ",\n            \"encryption_password\": ${jq_rsa(a.password)}"
+            }
+            let ev: Map<str, str> = Map.new()
+            ev.insert("encryption_password_line", line)
+            // $(cat <<EOF) drops the trailing newlines
+            let enc = expand(DISK_ENCRYPTION, ev)?
+            let keep = enc.len()
+            while keep > 0 && enc.byte(keep - 1) == '\n' { keep -= 1 }
+            v.insert("disk", disk.clone())
+            v.insert("boot_partition_size", "$boot_size")
+            v.insert("boot_partition_start", "$MIB")
+            v.insert("main_partition_size", "$main_size")
+            v.insert("main_partition_start", "$main_start")
+            v.insert("disk_encryption_config", "${enc[..keep]}")
+            expand(FULL_DISK, v)?
+        }
+        .FreeSpace { disk, plan } => {
+            v.insert("disk", disk.clone())
+            v.insert("needs_mklabel", "${plan.needs_mklabel}")
+            v.insert("EFI_START_B", "${plan.efi_start_b}")
+            v.insert("EFI_END_B", "${plan.efi_end_b}")
+            v.insert("ROOT_START_B", "${plan.root_start_b}")
+            v.insert("ROOT_END_B", "${plan.root_end_b}")
+            expand(FREE_SPACE, v)?
+        }
+    }
+}
+
+pub fn user_credentials(a: Answers) -> str {
+    if a.defer_provisioning { return "{\n    \"users\": []\n}\n" }
+    let p = jq_rsa(a.password)
+    let h = jq_rsa(a.password_hash)
+    let u = jq_rsa(a.username)
+    "{\n    \"encryption_password\": $p,\n    \"root_enc_password\": $h,\n    \"users\": [\n        {\n            \"enc_password\": $h,\n            \"groups\": [],\n            \"sudo\": true,\n            \"username\": $u\n        }\n    ]\n}\n"
+}
+
+priv struct NotNumber {
+    name: str,
+}
+
+priv fn env_num(name: str) -> i64 needs { std.sys.Env } fails { NotNumber } {
+    try {
+        std.num.parse_i64(env_or(name, ""))?
+    } catch {
+        std.Malformed { .. } => fail NotNumber { name: name.clone() },
+        std.Overflow { .. } => fail NotNumber { name: name.clone() },
+    }
+}
+
+/// `omarchy-wizard-blood emit full_disk|free_space`: the dry-run printout from the configurator's
+/// variables in the environment (the parity test feeds bash and this the same values).
+pub fn emit_main(what: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let a = Answers {
+        language: env_or("language", ""),
+        keyboard: env_or("keyboard", ""),
+        keyboard_label: env_or("keyboard_label", ""),
+        keyboard_input_method: env_or("keyboard_input_method", ""),
+        keyboard_xkb_layout: env_or("keyboard_xkb_layout", ""),
+        defer_provisioning: env_or("defer_provisioning", "") == "true",
+        timezone: env_or("timezone", ""),
+        username: env_or("username", ""),
+        password: env_or("password", ""),
+        password_hash: env_or("password_hash", ""),
+        hostname: env_or("hostname", ""),
+    }
+    let b = Build {
+        kernel: env_or("kernel_choice", ""),
+        arch: env_or("iso_arch", ""),
+        settings_package: env_or("OMARCHY_SETTINGS_PACKAGE", ""),
+        runtime_package: env_or("OMARCHY_RUNTIME_PACKAGE", ""),
+    }
+    try {
+        let t: Target = if what == "full_disk" {
+            Target.FullDisk { disk: env_or("disk", ""), size: env_num("disk_size")? }
+        } else if what == "free_space" {
+            Target.FreeSpace {
+                disk: env_or("disk", ""),
+                plan: FreePlan {
+                    needs_mklabel: env_or("needs_mklabel", "") == "true",
+                    efi_start_b: env_num("EFI_START_B")?,
+                    efi_end_b: env_num("EFI_END_B")?,
+                    root_start_b: env_num("ROOT_START_B")?,
+                    root_end_b: env_num("ROOT_END_B")?,
+                },
+            }
+        } else {
+            std.sys.Stdio.eprintln("emit: full_disk or free_space")
+            return 2
+        }
+        let conf = user_configuration(a, b, t)?
+        std.sys.Stdio.write_out("User Configuration:\n$conf\n\nUser Credentials:\n${user_credentials(a)}")?
+        0
+    } catch {
+        NotNumber { name } => {
+            std.sys.Stdio.eprintln("$name: not a number")
+            2
+        }
+        EmitError { why } => {
+            std.sys.Stdio.eprintln("emit: $why")
+            1
+        }
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+priv fn sample_answers() -> Answers {
+    Answers {
+        language: "nb",
+        keyboard: "no-latin1",
+        keyboard_label: "Norwegian",
+        keyboard_input_method: "none",
+        timezone: "Europe/Oslo",
+        username: "jonny",
+        password: "pa\"ss\\ø😀",
+        password_hash: r"$6$salt$hash",
+        hostname: "jonny-lenovo-thinkpadx200",
+    }
+}
+
+priv fn sample_build() -> Build {
+    Build { kernel: "linux-omarchy", arch: "x86_64", settings_package: "omarchy-settings", runtime_package: "omarchy" }
+}
+
+test "templates have nothing bash would treat specially" {
+    for t in [FULL_DISK, FREE_SPACE, DISK_ENCRYPTION] {
+        assert !t.contains("\\") && !t.contains("`") && !t.contains("$$(")
+    }
+}
+
+test "every variable is filled and the JSON parses" {
+    let a = sample_answers()
+    let full = user_configuration(a, sample_build(), Target.FullDisk { disk: "/dev/sda", size: 128_035_676_160 })?
+    let free = user_configuration(a, sample_build(), Target.FreeSpace { disk: "/dev/nvme0n1", plan: FreePlan { needs_mklabel: true } })?
+    for s in [full, free] {
+        let j = std.json.Value.parse(s)?
+        assert json_str(j.get("omarchy_install")?, "language") == "nb"
+    }
+    let c = std.json.Value.parse(user_credentials(a))?
+    assert json_str(c, "encryption_password") == "pa\"ss\\ø😀"
+}
+
+test "jq -Rsa escapes" {
+    assert jq_rsa("a\"b\\c\n\u{1}\u{7f}ø😀") == r#""a\"b\\c\n\u0001\u007f\u00f8\ud83d\ude00""#
+    assert jq_rsa("-n") == "\"\""
+    assert jq_rsa("-") == "\"-\""
+    assert jq_rsa("-nx") == "\"-nx\""
+}

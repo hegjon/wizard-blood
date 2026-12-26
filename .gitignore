@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/wizard
+/omarchy-wizard-blood
+/dist/
+/.sysroot/
+/bench-*.json
+__pycache__/

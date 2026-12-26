@@ -1,0 +1,241 @@
+/// i18n.sh and setup-form.sh's text lookups, ported from wizard-rs `src/i18n.rs`.
+///
+/// Two catalog families, as in bash, read into the same `Catalog`:
+/// - ISO strings: `$OMARCHY_ISO_I18N_DIR/en.json` with `<code>.json` laid over it.
+/// - setup-form strings: `$OMARCHY_PATH/default/i18n/en/cli.json` with `<lang>/cli.json` laid
+///   over it; its nested objects are read as dotted keys.
+namespace wizard
+
+priv fn all_in(s: str, lo: u8, hi: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < lo || s.byte(i) > hi { return false }
+    }
+    true
+}
+
+/// `^[a-z]{2,3}(-[A-Z]{2})?$`
+pub fn code_ok(code: str) -> bool {
+    let dash = code.find("-") ?? code.len()
+    let base: view str = code[0..dash]
+    if base.len() < 2 || base.len() > 3 || !all_in(base, 'a', 'z') { return false }
+    if dash == code.len() { return true }
+    let area: view str = code[dash + 1..]
+    area.len() == 2 && all_in(area, 'A', 'Z')
+}
+
+/// Whether this console is kmscon, which draws CJK and takes its keymap and font at launch.
+pub fn kmscon_on() -> bool needs { std.sys.Env } {
+    env_or("OMARCHY_KMSCON", "") == "1"
+}
+
+/// `${name:-fallback}`: an empty value counts as unset.
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+/// A file's bytes; None when it can't be read.
+pub fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// A JSON file's value; None when it can't be read or parsed.
+pub fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(raw) = read_file(path) else { return .None }
+    try {
+        .Some(std.json.Value.parse_bytes(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Whether `path` is a regular file, following symlinks (`[[ -f path ]]`).
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cjk(code: str) -> bool {
+    code.starts_with("zh-") || code == "ja" || code == "ko"
+}
+
+/// i18n_needs_kmscon: CJK scripts the VT font cannot draw.
+pub fn needs_kmscon(dir: str, code: str) -> bool needs { std.sys.Fs } {
+    cjk(code) && is_file("$dir/$code.json")
+}
+
+/// i18n_translated: the ISO has a catalog for `code` and the console can draw it.
+pub fn translated(dir: str, code: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !code_ok(code) || read_file("$dir/$code.json").is_none() { return false }
+    !needs_kmscon(dir, code) || kmscon_on()
+}
+
+/// A text catalog: English with a language's own strings laid over it, so a key the
+/// translation lacks reads in English, and one neither has reads as the key itself.
+pub struct Catalog {
+    pub map: Map<str, str>,
+}
+
+/// The ISO's strings (bash's `t`): `<dir>/<code>.json`, drawable on this console or not.
+pub fn Catalog.iso(dir: str, code: str) -> Catalog needs { std.sys.Fs } {
+    let map: Map<str, str> = Map.new()
+    if read_json("$dir/en.json") is .Some(v) { flatten("", v, mut map) }
+    if code != "en" && read_json("$dir/$code.json") is .Some(v) { flatten("", v, mut map) }
+    Catalog { map }
+}
+
+/// The setup form's strings (bash's `form_text`): `<dir>/<lang>/cli.json`.
+pub fn Catalog.form(dir: str, lang: str) -> Catalog needs { std.sys.Fs } {
+    let map: Map<str, str> = Map.new()
+    if read_json("$dir/en/cli.json") is .Some(v) { flatten("", v, mut map) }
+    if lang != "en" && code_ok(lang) && read_json("$dir/$lang/cli.json") is .Some(v) {
+        flatten("", v, mut map)
+    }
+    Catalog { map }
+}
+
+/// The text for `key`, with `%1`, `%2`, … replaced by `args`.
+pub fn Catalog.t(c: Catalog, key: str, args: Vec<str>) -> str {
+    subst(c.map.lookup(key) ?? key.clone(), args)
+}
+
+/// `%1`, `%2`, … in order, as bash's `${text//%$i/$arg}` loop does.
+pub fn subst(s: str, args: Vec<str>) -> str {
+    let out = s.clone()
+    for i in 0..args.len() {
+        out = out.replace("%${i + 1}", args[i])
+    }
+    out
+}
+
+/// A JSON value's strings by dotted key (`setupForm.usernamePrompt`), as jq paths read them.
+priv fn flatten(prefix: str, v: std.json.Value, mut into: Map<str, str>) {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let p = if prefix.is_empty() { keys.get(i).clone() } else { "$prefix.${keys.get(i)}" }
+                flatten(p, values.get(i), mut into)
+            }
+        }
+        std.json.Value.Str { .. } => {
+            if v.as_str_view() is .Some(s) { into.insert(prefix.clone(), s.to_owned()) }
+        }
+        _ => {}
+    }
+}
+
+/// The string at `key` of an object, or "".
+pub fn json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str_view() is .Some(s) { return s.to_owned() }
+    }
+    ""
+}
+
+/// One row of omarchy's default/i18n/locales.json.
+pub struct Locale {
+    pub code: str,
+    pub name: str,
+    pub english_name: str,
+}
+
+pub fn read_locales(path: str) -> Option<Vec<Locale>> needs { std.sys.Fs } {
+    let .Some(v) = read_json(path) else { return .None }
+    let out: Vec<Locale> = []
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let e = values.get(i)
+                out.push(Locale {
+                    code: keys.get(i).clone(),
+                    name: json_str(e, "name"),
+                    english_name: json_str(e, "englishName"),
+                })
+            }
+        }
+        std.json.Value.List { .. } => {
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(e) {
+                    out.push(Locale {
+                        code: json_str(e, "code"),
+                        name: json_str(e, "name"),
+                        english_name: json_str(e, "englishName"),
+                    })
+                }
+            }
+        }
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// The configurator's language_label: the native name where the installer is translated into
+/// it (`native`, as `translated` answers), else the English name; the code for an unknown one.
+pub fn language_label(locales: Vec<Locale>, code: str, native: bool) -> str {
+    for l in locales {
+        if l.code == code { return if native { l.name.clone() } else { l.english_name.clone() } }
+    }
+    code.clone()
+}
+
+/// language_rows' sort key: a leading Í or Č folded, then jq's ascii_downcase.
+pub fn sort_key(label: str) -> str {
+    let s = if label.starts_with("Í") {
+        "I${label[2..]}"
+    } else if label.starts_with("Č") {
+        "C${label[2..]}"
+    } else {
+        label.clone()
+    }
+    std.text.ascii_lower_str(s)
+}
+
+/// A picker's row: what it shows and what choosing it answers.
+pub struct Row {
+    pub label: str,
+    pub value: str,
+}
+
+/// language_rows: the current language first, then by `sort_key`.
+pub fn language_rows(locales: Vec<Locale>, iso_dir: str, current: str) -> Vec<Row> needs { std.sys.Env, std.sys.Fs } {
+    let rows: Vec<(str, Row)> = []
+    for l in locales {
+        let label = language_label(locales, l.code, translated(iso_dir, l.code))
+        let first = if l.code == current { "0" } else { "1" }
+        rows.push(("$first${sort_key(label)}", Row { label, value: l.code.clone() }))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Row> = []
+    for r in move rows { out.push(r.1) }
+    out
+}
+
+test "language codes" {
+    for ok in ["en", "fil", "pt-BR", "zh-TW"] { assert code_ok(ok) }
+    for bad in ["", "e", "engl", "EN", "pt-br", "pt-BRA", "pt_BR", "../x"] { assert !code_ok(bad) }
+}
+
+test "substitution" {
+    assert subst("%1 on %2, %1", ["a", "b"]) == "a on b, a"
+    assert subst("plain", []) == "plain"
+}
+
+test "nested catalogs flatten to dotted keys" {
+    let map: Map<str, str> = Map.new()
+    flatten("", std.json.Value.parse("{\"a\":{\"b\":\"x\",\"n\":3},\"c\":\"y\"}")?, mut map)
+    assert map.lookup("a.b") == .Some("x")
+    assert map.lookup("c") == .Some("y")
+    assert map.len() == 2
+}
+
+test "sort keys fold the two accented capitals" {
+    assert sort_key("Íslenska") == "islenska"
+    assert sort_key("Čeština") == "ceština"
+}

@@ -1,0 +1,1002 @@
+/// The setup prompts, standing in for gum: choose, filter, input, confirm, the summary table and
+/// the greeter. Ported from wizard-rs `src/ui.rs`. Text inputs see raw key events, so
+/// h/j/k/l/g/G/y/n type letters there instead of moving.
+namespace wizard
+
+/// gum's default cursor and selection colour. The ISO's console has no GUM_* theme exports,
+/// unlike an Omarchy desktop (hypr/gum.lua).
+pub const ACCENT: Color = Color.Idx { n: 212 }
+/// gum's default header colour.
+pub const HEADER: Color = Color.Idx { n: 99 }
+/// The setup form's input prompt, `--prompt.foreground "#845DF9"`.
+pub const PROMPT: Color = Color.Rgb { r: 132, g: 93, b: 249 }
+/// `say --foreground 8`.
+pub const DIM: Color = Color.Idx { n: 8 }
+/// gum's default placeholder and filter prompt colour.
+pub const FAINT: Color = Color.Idx { n: 240 }
+/// gum choose's paginator on a dark background: the current page's dot and the others.
+const DOT_ON: Color = Color.Rgb { r: 151, g: 151, b: 151 }
+const DOT_OFF: Color = Color.Rgb { r: 60, g: 60, b: 60 }
+pub const NORMAL: Color = Color.Reset
+/// `--foreground 1`: warnings.
+pub const RED: Color = Color.Idx { n: 1 }
+const BLACK: Color = Color.Idx { n: 0 }
+const GREEN: Color = Color.Idx { n: 2 }
+const CYAN: Color = Color.Idx { n: 6 }
+const GRAY: Color = Color.Idx { n: 7 }
+
+/// bubbles' textinput blinks its cursor this often, and shows it again on every key.
+const BLINK_MS: i32 = 530
+
+/// Why a prompt ended without an answer: gum's exit 1 (Esc) and 130 (Ctrl+C).
+@derive(Copy, Eq)
+pub enum Stop {
+    Back,
+    Sig,
+}
+
+/// The wizard is over: the exit status, everything already printed and the terminal given back.
+@derive(Copy, Eq)
+pub struct Exit {
+    pub code: u8,
+}
+
+/// What a key did to a prompt. The answer itself is in the prompt's fields.
+@derive(Copy, Eq)
+pub enum Step {
+    More,
+    Done,
+    Back,
+}
+
+pub trait Prompt {
+    fn render(mut p: Self, mut f: Frame, a: Rect)
+    fn key(mut p: Self, k: Key) -> Step
+    /// The view ends in an empty line (gum choose's does), which is all bubbletea erases on
+    /// Ctrl+C.
+    fn blank_tail(p: Self) -> bool
+}
+
+/// A line of a step's text, over its prompt.
+pub struct Say {
+    pub text: str,
+    pub color: Color = NORMAL,
+}
+
+// ---------------------------------------------------------------- text
+
+/// Word wrap to `w` columns (huh wraps titles to the form width).
+pub fn wrap(s: str, w: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let cur = ""
+    for word in s.split(" ") {
+        if !cur.is_empty() && std.text.str_width(cur) + 1 + std.text.str_width(word) > w {
+            lines.push(std.mem.take(mut cur))
+        }
+        if !cur.is_empty() { cur.push(" ") }
+        cur.push(word)
+    }
+    lines.push(cur)
+    lines
+}
+
+/// `s` in `w` columns, its end replaced by an ellipsis when it is longer.
+pub fn truncate(s: str, w: u64) -> str {
+    if std.text.str_width(s) <= w { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        if std.text.str_width(out) + std.text.char_width(c) + 1 > w { break }
+        std.text.push_char(mut out, c)
+    }
+    out.push("…")
+    out
+}
+
+pub fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn widest(lines: Vec<str>) -> u64 {
+    let w: u64 = 0
+    for l in lines { w = std.num.max(w, std.text.str_width(l)) }
+    w
+}
+
+// ---------------------------------------------------------------- the screen
+
+/// The logo's file (for the greeter's animation), its lines and the widest one's width.
+pub struct Logo {
+    pub path: str,
+    pub lines: Vec<str>,
+    pub width: u64,
+}
+
+pub fn load_logo(path: str) -> Logo needs { Machine } fails { Exit } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            fail Exit { code: 1 }
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("$path: not UTF-8")
+            fail Exit { code: 1 }
+        }
+    }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    let lines = "${text[..end]}".split("\n")
+    let width = widest(lines)
+    Logo { path: path.clone(), lines, width }
+}
+
+/// The column steps are drawn in: from the centred logo's left edge to the right edge of the
+/// screen, as the configurator's PADDING_LEFT.
+pub fn column(a: Rect, logo_w: u64) -> Rect {
+    let x = less(a.w, logo_w) / 2
+    Rect { x: a.x + x, w: a.w - x, ..a }
+}
+
+priv fn logo_lines(logo: Logo) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    for l in logo.lines { lines.push(Line.styled(l, fg(GREEN))) }
+    lines
+}
+
+/// draw_screen: the logo from row 1, a blank line, the step's text; returns the area left for
+/// the prompt.
+priv fn draw_step(mut f: Frame, logo: Logo, intro: Vec<Say>) -> Rect {
+    let col = column(f.area(), logo.width)
+    let lines = logo_lines(logo)
+    lines.push(Line.raw(""))
+    for s in intro {
+        for w in wrap(s.text, std.num.max(col.w, 10)) { lines.push(Line.styled(w, fg(s.color))) }
+    }
+    // The configurator leaves a blank line between its text and the prompt.
+    if intro.len() > 0 && !intro[intro.len() - 1].text.is_empty() { lines.push(Line.raw("")) }
+    let h = std.num.min(lines.len(), less(col.h, 1))
+    f.lines(Rect { y: 1, h, ..col }, lines)
+    Rect { y: 1 + h, h: less(col.h, 1 + h), ..col }
+}
+
+/// The terminal and the logo every screen is drawn under.
+pub struct Ui {
+    pub term: Term,
+    pub logo: Logo,
+    /// The row the terminal is given back from: what is drawn above it stays on screen.
+    priv cut: u64,
+    /// A blinking cursor is in its shown half.
+    priv cursor: bool,
+}
+
+/// Takes the terminal; the wizard is over when there is none.
+pub fn Ui.open(move logo: Logo) -> Ui needs { Machine } fails { Exit } {
+    let term = Term.open() catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("/dev/tty: $kind")
+            fail Exit { code: 1 }
+        }
+    }
+    Ui { term, logo, cut: 0, cursor: true }
+}
+
+/// Gives the terminal back, as gum leaves it: the step's text stays, and after a Ctrl+C the
+/// prompt under it too. What is printed next follows that.
+pub fn Ui.leave(ui: Ui) needs { Machine } {
+    ui.term.leave(ui.cut)
+}
+
+/// Gives the terminal back and prints `msg` (if any) to stderr. Answers what to fail with.
+pub fn Ui.quit(ui: Ui, code: u8, msg: str) -> Exit needs { Machine } {
+    ui.leave()
+    if !msg.is_empty() { std.sys.Stdio.eprintln(msg) }
+    Exit { code }
+}
+
+/// The configurator's abort(): its message and the retry hint at the steps' column under what
+/// the prompt left on screen; exit 1.
+pub fn Ui.abort(ui: Ui, iso: Catalog, why: str) -> Exit needs { Machine } {
+    let (cols, _) = ui.term.size()
+    let pad = repeat(" ", column(Rect { x: 0, y: 0, w: cols, h: 1 }, ui.logo.width).x)
+    let retry = iso.t("abort.retry", ["./.automated_script.sh"])
+    ui.quit(1, "$pad$why\n\n$pad$retry")
+}
+
+/// Draws the step and runs one prompt until it answers.
+pub fn Ui.run<P: Prompt>(mut ui: Ui, intro: Vec<Say>, mut p: P) needs { Machine } fails { Stop } {
+    loop {
+        let f = ui.term.frame()
+        f.cursor = ui.cursor
+        let a = draw_step(mut f, ui.logo, intro)
+        p.render(mut f, a)
+        let end = f.used_rows()
+        ui.term.draw(move f)
+        // gum erases its prompt when it exits on Enter or Esc
+        ui.cut = a.y
+        match ui.term.event(BLINK_MS) {
+            .Gone => fail Stop.Sig,
+            .Tick => ui.cursor = !ui.cursor,
+            .Resize => ui.cursor = true,
+            .Key { key } => {
+                ui.cursor = true
+                if key.is_ctrl('c') {
+                    // gum quits with tea.Interrupt, which skips the final (empty) render, and
+                    // bubbletea erases the view's last line on its way out: the input line, the
+                    // filter's last row, the confirm buttons, or choose's empty last line. What
+                    // follows starts there.
+                    ui.cut = std.num.max(if p.blank_tail() { end } else { less(end, 1) }, a.y)
+                    fail Stop.Sig
+                }
+                match p.key(key) {
+                    .Done => return,
+                    .Back => fail Stop.Back,
+                    .More => {}
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- greeter
+
+pub struct Greeter {
+    pub tagline: str,
+    pub hint: str,
+    /// The "just try" choice, when the ISO offers one.
+    pub try_hint: Option<str>,
+    pub sel: u64 = 0,
+}
+
+/// Draws the screen and returns the row under the logo.
+priv fn Greeter.render(g: Greeter, mut f: Frame, logo: Logo) -> u64 {
+    let a = f.area()
+    let lh = logo.lines.len()
+    // content_h = logo_h + 4 + last, centred on the screen
+    let ch = lh + 4 + if g.try_hint.is_some() { 1 } else { 0 }
+    let top = less(a.h, ch) / 2
+    f.lines(Rect { y: top, h: lh, ..column(a, logo.width) }, logo_lines(logo))
+    centred(mut f, top + lh + 1, g.tagline, NORMAL)
+    centred(mut f, top + lh + 3, g.hint, if g.sel == 0 { NORMAL } else { DIM })
+    if g.try_hint is .Some(t) { centred(mut f, top + lh + 4, t, if g.sel == 1 { NORMAL } else { DIM }) }
+    top + lh
+}
+
+/// greeter_choices: pad = (cols - width) / 2, rounding down.
+priv fn centred(mut f: Frame, y: u64, s: str, c: Color) {
+    let r = column(f.area(), std.text.str_width(s))
+    f.line(r.x, y, r.w, Line.styled(s, fg(c)))
+}
+
+/// Enter answers the selected choice, Space the second one.
+priv fn Greeter.key(mut g: Greeter, k: Key) -> Step {
+    let can_try = g.try_hint.is_some()
+    if k.code == Code.Enter { return Step.Done }
+    if can_try {
+        if k.code == Code.Char(' ') {
+            g.sel = 1
+            return Step.Done
+        }
+        if k.code is .Down | .Up | .Tab { g.sel = 1 - g.sel }
+    }
+    Step.More
+}
+
+/// The welcome: true when the visitor asked to just try.
+pub fn Ui.greeter(mut ui: Ui, mut g: Greeter, ready: str) -> bool needs { Machine } fails { Stop } {
+    // nothing of the greeter stays on screen, but after Ctrl+C
+    ui.cut = 0
+    loop {
+        let below = ui.draw_greeter(g)
+        mark_ready(ready)
+        // Started once per layout: without ttfx, not tried again on every key.
+        let anim = colorshift(ui.term, ui.logo.path, below)
+        let end: Option<Step> = loop {
+            match ui.term.event(-1) {
+                .Gone => break .Some(Step.Back),
+                // Laid out again for the new size, with the animation started over on it.
+                .Resize => break .None,
+                .Tick => {}
+                .Key { key } => {
+                    if key.is_ctrl('c') { break .Some(Step.More) }
+                    if g.key(key) == Step.Done { break .Some(Step.Done) }
+                    let _ = ui.draw_greeter(g)
+                }
+            }
+        }
+        halt(ui.term, move anim)
+        if end == .Some(Step.More) {
+            // SIGINT ends bash's greeter with the screen as it was: kept, the cursor under the
+            // choices.
+            ui.cut = below + 4 + if g.try_hint.is_some() { 1 } else { 0 }
+            fail Stop.Sig
+        }
+        // ttfx stopped mid-frame leaves its colours on the logo
+        ui.term.clear()
+        if end == .Some(Step.Done) { return g.sel == 1 }
+        if end == .Some(Step.Back) { fail Stop.Sig }
+    }
+}
+
+priv fn Ui.draw_greeter(mut ui: Ui, g: Greeter) -> u64 needs { Machine } {
+    let f = ui.term.frame()
+    let below = g.render(mut f, ui.logo)
+    ui.term.draw(move f)
+    below
+}
+
+/// The first frame is on screen: the ready marker records the seconds from boot to the logo and
+/// releases the background medium hashing. The first greeter writes it; a later one (after
+/// "try") leaves it.
+priv fn mark_ready(path: str) needs { Machine } {
+    try {
+        if std.sys.Fs.exists(path)? { return }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let up = read_text("/proc/uptime") ?? ""
+        let sec: view str = up[..up.find(" ") ?? 0]
+        std.sys.write_text(path, if sec.is_empty() { "" } else { "$sec\n" })?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// A text file, None when it can't be read.
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The configurator's greeter animation: ttfx's colorshift over the logo, a green base with a
+/// cyan accent drifting through, painted upward from the row under the logo (0-based `below`).
+/// The same invocation as the bash greeter; without ttfx the logo stays plain green.
+priv fn colorshift(t: Term, logo: str, below: u64) -> Option<std.sys.IoChild> needs { Machine } {
+    // kmscon draws 256-colour codes as xterm's own colours: there the stops are 24-bit.
+    let kms = kmscon_on()
+    let green = if kms { "9ece6a" } else { "2" }
+    let bright = if kms { "9ece6a" } else { "10" }
+    let cyan = if kms { "7dcfff" } else { "6" }
+    let (cols, _) = t.size()
+    let c = std.sys.command("ttfx")
+    // ttfx centres two columns right of plain centring.
+    let canvas = if cols > 2 { cols - 2 } else { cols }
+    for a in ["-i", logo.clone(), "--canvas-width", "$canvas", "--anchor-text", "c", "--frame-rate", "60", "--reuse-canvas"] {
+        std.sys.arg(mut c, a)
+    }
+    if !kms { std.sys.arg(mut c, "--xterm-colors") }
+    for a in ["colorshift", "--gradient-stops", green.clone(), bright.clone(), cyan, bright.clone()] { std.sys.arg(mut c, a) }
+    for a in ["--gradient-frames", "3", "--cycles", "1000", "--final-gradient-stops", green] { std.sys.arg(mut c, a) }
+    // ttfx ends its lines with a bare newline, as the bash greeter's cooked output turns into a
+    // carriage return too; raw mode has that off. Everything here moves the cursor absolutely, so
+    // it doesn't mind.
+    t.onlcr(true)
+    t.write("\x1b[${below + 1};1H\x1b7")
+    try {
+        .Some(std.sys.spawn_io(c, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: "/dev/tty", append: true },
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+        })?)
+    } catch {
+        std.sys.IoError { .. } => {
+            // No ttfx: the tty goes back to raw output, and the logo stays plain.
+            t.onlcr(false)
+            .None
+        }
+    }
+}
+
+/// Ends the animation, leaving its last frame on screen.
+priv fn halt(t: Term, move anim: Option<std.sys.IoChild>) needs { Machine } {
+    match move anim {
+        .Some(c) => {
+            // SIGTERM as the bash greeter's `kill`: ttfx lets go of the tty cleanly, where
+            // SIGKILL can cut an escape sequence short and swallow what follows.
+            std.sys.Process.kill(c.pid().to_u64(), std.os.SIGTERM) catch { std.os.Errno { .. } => {} }
+            let _ = std.sys.IoChild.wait(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            t.onlcr(false)
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------- choose
+
+/// Keeps the cursor inside a window of `rows` rows.
+priv fn scroll(off: u64, cur: u64, rows: u64) -> u64 {
+    if cur < off { cur } else if rows > 0 && cur >= off + rows { cur + 1 - rows } else { off }
+}
+
+priv fn header_lines(h: str, w: u64) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    if h.is_empty() { return lines }
+    for l in wrap(h, w) { lines.push(Line.styled(l, fg(HEADER))) }
+    lines
+}
+
+priv fn item_line(s: str, on: bool, w: u64) -> Line {
+    let text = truncate(s, less(w, 2))
+    if on { Line.styled("> $text", fg(ACCENT)) } else { Line.raw("  $text") }
+}
+
+/// Up and Down move `cur` through `n` items. `gum` wraps at the ends and adds paging and
+/// Ctrl+N/P; without it the cursor stops at the ends (the disk screens' huh select).
+priv fn step(cur: u64, n: u64, k: Key, letters: bool, gum: bool) -> u64 {
+    if n == 0 { return cur }
+    let ch: u32 = if letters { k.typed() ?? 0 } else { 0 }
+    if k.code == Code.Up || ch == 'k' || (gum && k.is_ctrl('p')) {
+        if gum { (cur + n - 1) % n } else { less(cur, 1) }
+    } else if k.code == Code.Down || ch == 'j' || (gum && k.is_ctrl('n')) {
+        if gum { (cur + 1) % n } else { std.num.min(cur + 1, n - 1) }
+    } else if k.code == Code.Home || ch == 'g' {
+        0
+    } else if k.code == Code.End || ch == 'G' {
+        n - 1
+    } else if gum && k.code == Code.PageUp {
+        less(cur, 10)
+    } else if gum && k.code == Code.PageDown {
+        std.num.min(cur + 10, n - 1)
+    } else {
+        cur
+    }
+}
+
+pub struct Choose {
+    pub header: str,
+    pub items: Vec<str>,
+    /// The answer once it is done.
+    pub cur: u64 = 0,
+    pub rows: u64 = 10,
+    /// gum's keys (see `step`); off for the disk screens.
+    pub gum: bool = true,
+    priv off: u64 = 0,
+}
+
+pub fn Choose.new(header: str, move items: Vec<str>, cur: u64, rows: u64) -> Choose {
+    let last = less(items.len(), 1)
+    Choose { header: header.clone(), items, cur: std.num.min(cur, last), rows }
+}
+
+impl Prompt for Choose {
+    fn render(mut p: Self, mut f: Frame, a: Rect) {
+        let w = std.num.max(a.w, 10)
+        let lines = header_lines(p.header, w)
+        let rows = std.num.min(p.rows, std.num.max(less(a.h, lines.len()), 1))
+        // gum choose pages instead of scrolling: the page holding the cursor.
+        p.off = if p.gum { p.cur / rows * rows } else { scroll(p.off, p.cur, rows) }
+        let shown = std.num.min(less(p.items.len(), p.off), rows)
+        for i in p.off..p.off + shown { lines.push(item_line(p.items[i], i == p.cur, w)) }
+        let pages = (p.items.len() + rows - 1) / rows
+        if p.gum && pages > 1 {
+            // A blank row past a full page, then the paginator's dots.
+            for _ in 0..rows - shown + 1 { lines.push(Line.raw("")) }
+            let dots: Vec<Span> = [Span { text: "  " }]
+            for i in 0..pages {
+                dots.push(Span { text: "•", style: fg(if i == p.cur / rows { DOT_ON } else { DOT_OFF }) })
+            }
+            lines.push(Line { spans: dots })
+        }
+        f.lines(a, lines)
+    }
+
+    fn key(mut p: Self, k: Key) -> Step {
+        if k.code == Code.Enter && !p.items.is_empty() { return Step.Done }
+        if k.code == Code.Esc { return Step.Back }
+        p.cur = step(p.cur, p.items.len(), k, true, p.gum)
+        Step.More
+    }
+
+    fn blank_tail(_p: Self) -> bool { true }
+}
+
+// ---------------------------------------------------------------- text line
+
+/// bubbles' textinput, the query line of gum filter and the line of gum input: the keys that
+/// move its cursor and edit it.
+pub struct TextLine {
+    priv value: Vec<u32> = [],
+    priv pos: u64 = 0,
+}
+
+pub fn TextLine.text(l: TextLine) -> str { chars_str(l.value) }
+
+/// Characters are kept as the `u32` a decoded key or string gave, so `Char` never traps on them.
+priv fn chars_str(cs: [u32]) -> str {
+    let s = ""
+    for c in cs { std.text.push_char(mut s, std.text.Char(c)) }
+    s
+}
+
+/// Drops characters `from..to` and leaves the cursor at `from`.
+priv fn TextLine.cut(mut l: TextLine, from: u64, to: u64) {
+    let kept: Vec<u32> = []
+    for i in 0..l.value.len() {
+        if i < from || i >= to { kept.push(l.value[i]) }
+    }
+    l.value = kept
+    l.pos = from
+}
+
+/// Types or edits; false for a key the line leaves alone. `secret` is echo mode password, where
+/// Ctrl+W deletes all before the cursor.
+priv fn TextLine.key(mut l: TextLine, k: Key, secret: bool) -> bool {
+    let n = l.value.len()
+    if k.typed() is .Some(c) {
+        l.value.push(c)
+        for i in 0..n - l.pos {
+            l.value[n - i] = l.value[n - i - 1]
+        }
+        l.value[l.pos] = c
+        l.pos += 1
+        return true
+    }
+    let word = k.alt || k.ctrl
+    let alt: u32 = if k.alt && k.code is .Char(c) { c } else { 0 }
+    let ctl: u32 = if k.ctrl && k.code is .Char(c) { c } else { 0 }
+    let at = l.pos
+    if (word && k.code == Code.Left) || alt == 'b' {
+        l.pos = l.word_start(secret)
+    } else if (word && k.code == Code.Right) || alt == 'f' {
+        l.pos = l.word_end(secret)
+    } else if (k.alt && k.code == Code.Delete) || alt == 'd' {
+        l.cut(at, l.word_end(secret))
+    } else if (k.alt && k.code == Code.Backspace) || ctl == 'w' {
+        l.cut(l.word_start(secret), at)
+    } else if k.code == Code.Backspace || ctl == 'h' {
+        l.cut(less(at, 1), at)
+    } else if k.code == Code.Delete || ctl == 'd' {
+        l.cut(at, at + 1)
+    } else if k.code == Code.Left || ctl == 'b' {
+        l.pos = less(at, 1)
+    } else if k.code == Code.Right || ctl == 'f' {
+        l.pos = std.num.min(at + 1, n)
+    } else if k.code == Code.Home || ctl == 'a' {
+        l.pos = 0
+    } else if k.code == Code.End || ctl == 'e' {
+        l.pos = n
+    } else if ctl == 'u' {
+        l.cut(0, at)
+    } else if ctl == 'k' {
+        l.cut(at, n)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Where the word left of the cursor starts, past the spaces before the cursor. A password has
+/// no words: its start.
+priv fn TextLine.word_start(l: TextLine, secret: bool) -> u64 {
+    if secret { return 0 }
+    let i = l.pos
+    while i > 0 && std.text.is_whitespace(std.text.Char(l.value[i - 1])) { i -= 1 }
+    while i > 0 && !std.text.is_whitespace(std.text.Char(l.value[i - 1])) { i -= 1 }
+    i
+}
+
+/// Where the word right of the cursor ends, past the spaces after the cursor.
+priv fn TextLine.word_end(l: TextLine, secret: bool) -> u64 {
+    let n = l.value.len()
+    if secret { return n }
+    let i = l.pos
+    while i < n && std.text.is_whitespace(std.text.Char(l.value[i])) { i += 1 }
+    while i < n && !std.text.is_whitespace(std.text.Char(l.value[i])) { i += 1 }
+    i
+}
+
+/// The cursor cell: reversed in `color` while shown, `off` (the cell's own style: placeholder or
+/// plain text) in the hidden half of the blink.
+priv fn cursor_cell(text: str, color: Color, off: Style, shown: bool) -> Span {
+    Span { text: text.clone(), style: if shown { Style { fg: color, reversed: true } } else { off } }
+}
+
+/// The text (stars for a password), or `placeholder` when empty, with the block cursor.
+priv fn TextLine.spans(l: TextLine, placeholder: str, secret: bool, color: Color, shown: bool) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    if l.value.is_empty() {
+        let first: u64 = if placeholder.is_empty() { 0 } else { std.text.decode_char(placeholder, 0).len }
+        let under = if first == 0 { " " } else { "${placeholder[..first]}" }
+        spans.push(cursor_cell(under, color, fg(FAINT), shown))
+        spans.push(Span { text: "${placeholder[first..]}", style: fg(FAINT) })
+        return spans
+    }
+    let text: Vec<u32> = if secret { Vec.filled<u32>(l.value.len(), '*') } else { l.value.clone() }
+    let n = text.len()
+    spans.push(Span { text: chars_str(text[..l.pos]) })
+    let at = if l.pos < n { chars_str(text[l.pos..l.pos + 1]) } else { " " }
+    spans.push(cursor_cell(at, color, PLAIN, shown))
+    if l.pos + 1 < n { spans.push(Span { text: chars_str(text[l.pos + 1..]) }) }
+    spans
+}
+
+// ---------------------------------------------------------------- filter
+
+/// gum filter's matching, simplified: substring hits first (earlier is better), then in-order
+/// subsequence hits (tighter is better).
+pub fn score(item: str, query: str) -> Option<i64> {
+    if query.is_empty() { return .Some(0) }
+    let it = std.text.lower(item)
+    let q = std.text.lower(query)
+    if (try it.find(q)).ok() is .Some(p) { return .Some(1_000_000 - p.to_i64()) }
+    let want: Vec<u32> = []
+    for c in q.chars() {
+        let x: u32 = c
+        want.push(x)
+    }
+    let hit: u64 = 0
+    let first: i64 = 0
+    let last: i64 = 0
+    let i: i64 = 0
+    for c in it.chars() {
+        if hit < want.len() && want[hit] == c {
+            if hit == 0 { first = i }
+            last = i
+            hit += 1
+        }
+        i += 1
+    }
+    if hit < want.len() { .None } else { .Some(first - last) }
+}
+
+pub fn filter_order(items: Vec<str>, q: str) -> Vec<u64> {
+    let hits: Vec<(i64, u64)> = []
+    for i in 0..items.len() {
+        if score(items[i], q) is .Some(sc) { hits.push((sc, i)) }
+    }
+    // stable: ties keep list order
+    hits.sort_by { a, b => b.0.cmp(a.0) }
+    [h.1 for h in hits]
+}
+
+pub struct Filter {
+    pub header: str,
+    pub placeholder: str,
+    pub items: Vec<str>,
+    pub rows: u64,
+    priv query: TextLine = TextLine {},
+    priv hits: Vec<u64>,
+    priv cur: u64 = 0,
+    priv off: u64 = 0,
+}
+
+pub fn Filter.new(header: str, placeholder: str, move items: Vec<str>, rows: u64) -> Filter {
+    let hits: Vec<u64> = []
+    for i in 0..items.len() { hits.push(i) }
+    Filter { header: header.clone(), placeholder: placeholder.clone(), items, rows, hits }
+}
+
+/// The item the cursor is on: the answer once it is done.
+pub fn Filter.picked(p: Filter) -> u64 { p.hits[p.cur] }
+
+impl Prompt for Filter {
+    fn render(mut p: Self, mut f: Frame, a: Rect) {
+        let w = std.num.max(a.w, 10)
+        let lines = header_lines(p.header, w)
+        let input: Vec<Span> = [Span { text: "> ", style: fg(FAINT) }]
+        for s in move p.query.spans(p.placeholder, false, GRAY, f.cursor) { input.push(s) }
+        lines.push(Line { spans: input })
+        // gum filter --height N shows N-1 matches under the header.
+        let rows = std.num.max(std.num.min(less(p.rows, 1), less(a.h, lines.len())), 1)
+        p.off = scroll(p.off, p.cur, rows)
+        for n in p.off..std.num.min(p.off + rows, p.hits.len()) {
+            let s = truncate(p.items[p.hits[n]], less(w, 2))
+            lines.push(if n == p.cur {
+                Line { spans: [Span { text: "•", style: fg(ACCENT) }, Span { text: " $s" }] }
+            } else {
+                Line.raw("  $s")
+            })
+        }
+        f.lines(a, lines)
+    }
+
+    fn key(mut p: Self, k: Key) -> Step {
+        if k.code == Code.Enter { return if p.cur < p.hits.len() { Step.Done } else { Step.More } }
+        if k.code == Code.Esc { return Step.Back }
+        // Every key goes to the query line first (Home and End move its cursor, not the list).
+        // Up and Down (with Ctrl+K and Ctrl+P, Ctrl+J and Ctrl+N) then move the list, round, and
+        // do not match again: after Ctrl+K, which also deleted to the line's end, the list is the
+        // old query's until the next key. Any other key matches again.
+        let _ = p.query.key(k, false)
+        if k.code == Code.Up || k.is_ctrl('k') || k.is_ctrl('p') {
+            p.cur = step(p.cur, p.hits.len(), Key { code: Code.Up }, false, true)
+        } else if k.code == Code.Down || k.is_ctrl('j') || k.is_ctrl('n') {
+            p.cur = step(p.cur, p.hits.len(), Key { code: Code.Down }, false, true)
+        } else {
+            // gum filter keeps the cursor's row (clamped) and the list's scroll
+            p.hits = filter_order(p.items, p.query.text())
+            p.cur = std.num.min(p.cur, less(p.hits.len(), 1))
+            p.off = std.num.min(p.off, less(p.hits.len(), std.num.max(p.rows, 1)))
+        }
+        Step.More
+    }
+
+    fn blank_tail(_p: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------- input
+
+pub struct Input {
+    pub prompt: str,
+    pub placeholder: str = "",
+    pub password: bool = false,
+    /// Why the last answer was refused, until the next letter.
+    pub notice: str = "",
+    priv line: TextLine = TextLine {},
+}
+
+pub fn Input.new(prompt: str, placeholder: str, password: bool) -> Input {
+    Input { prompt: prompt.clone(), placeholder: placeholder.clone(), password }
+}
+
+/// The text typed: the answer once it is done.
+pub fn Input.value(p: Input) -> str { p.line.text() }
+
+impl Prompt for Input {
+    fn render(mut p: Self, mut f: Frame, a: Rect) {
+        let spans: Vec<Span> = [Span { text: p.prompt.clone(), style: fg(PROMPT) }]
+        for s in move p.line.spans(p.placeholder, p.password, ACCENT, f.cursor) { spans.push(s) }
+        let lines: Vec<Line> = [Line { spans }]
+        if !p.notice.is_empty() {
+            lines.push(Line.raw(""))
+            for l in wrap(p.notice, std.num.max(a.w, 10)) { lines.push(Line.styled(l, fg(RED))) }
+        }
+        f.lines(a, lines)
+    }
+
+    fn key(mut p: Self, k: Key) -> Step {
+        if k.code == Code.Enter { return Step.Done }
+        if k.code == Code.Esc { return Step.Back }
+        if p.line.key(k, p.password) && k.typed().is_some() { p.notice = "" }
+        Step.More
+    }
+
+    fn blank_tail(_p: Self) -> bool { false }
+}
+
+// ---------------------------------------------------------------- confirm
+
+/// gum table -s TAB -p: a rounded table, a space either side of each cell, the first row its
+/// header and the first data row bold (gum's selected-row style).
+pub fn table_lines(rows: Vec<(str, str)>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if rows.is_empty() { return out }
+    let w0: u64 = 0
+    let w1: u64 = 0
+    for r in rows {
+        w0 = std.num.max(w0, std.text.str_width(r.0) + 2)
+        w1 = std.num.max(w1, std.text.str_width(r.1) + 2)
+    }
+    let a = repeat("─", w0)
+    let b = repeat("─", w1)
+    out.push(Line.raw("╭$a┬$b╮"))
+    for i in 0..rows.len() {
+        let bold = Style { bold: i == 1 }
+        out.push(Line {
+            spans: [
+                Span { text: "│ " },
+                Span { text: rows[i].0.clone(), style: bold },
+                Span { text: "${repeat(" ", w0 - 1 - std.text.str_width(rows[i].0))}│ " },
+                Span { text: rows[i].1.clone(), style: bold },
+                Span { text: "${repeat(" ", w1 - 1 - std.text.str_width(rows[i].1))}│" },
+            ],
+        })
+        if i == 0 { out.push(Line.raw("├$a┼$b┤")) }
+    }
+    out.push(Line.raw("╰$a┴$b╯"))
+    out
+}
+
+pub struct Confirm {
+    pub prompt: str,
+    pub yes: str,
+    pub no: str,
+    /// The button selected: the answer once it is done.
+    pub val: bool = true,
+    pub table: Vec<Line> = [],
+    /// The buttons centred under the prompt (gum, the disk overwrite confirm) rather than from
+    /// the left edge (the setup form's confirms).
+    pub center: bool = false,
+}
+
+pub fn Confirm.new(prompt: str, yes: str, no: str) -> Confirm {
+    Confirm { prompt: prompt.clone(), yes: yes.clone(), no: no.clone() }
+}
+
+impl Prompt for Confirm {
+    /// gum confirm: the prompt, a blank line and the buttons.
+    fn render(mut p: Self, mut f: Frame, a: Rect) {
+        let lines: Vec<Line> = p.table.clone()
+        if !lines.is_empty() { lines.push(Line.raw("")) }
+        let prompt = wrap(p.prompt, less(std.num.max(a.w, 10), 1))
+        // GUM_CONFIRM_*: prompt 6, selected 0 on 2, unselected 7 on 0, padding 0 3, margin 1. gum
+        // confirm draws one column in from its padding, the table does not.
+        for l in prompt {
+            lines.push(Line { spans: [Span { text: " " }, Span { text: l.clone(), style: Style { fg: CYAN, bold: true } }] })
+        }
+        let yes = "   ${p.yes}   "
+        let no = "   ${p.no}   "
+        let left = a.x + 1
+        let y = a.y + lines.len() + 1
+        // the columns the buttons share, and the space between them
+        let room = less(a.w, 1)
+        let gap: u64 = 2
+        if p.center {
+            // Short of rows, the prompt gives way rather than the buttons, and the blank line
+            // before the prompt's last row. The pair sits centred under the prompt, margin-right
+            // 1 on each button.
+            y = std.num.min(y, a.y + less(a.h, 1))
+            f.lines(Rect { h: if a.h == 2 { 1 } else { less(y - a.y, 1) }, ..a }, lines)
+            room = std.num.min(widest(prompt), room)
+            gap = 1
+        } else {
+            // one block from the top: short of rows, the buttons are clipped first
+            f.lines(a, lines)
+        }
+        if y >= a.bottom() { return }
+        let yw = std.text.str_width(yes)
+        let nw = std.text.str_width(no)
+        let spare = less(room, yw + nw + 2)
+        // an odd column left over goes right (lipgloss/gum rounding)
+        let x = left + if p.center { spare / 2 } else { 0 }
+        // Short of columns, both are cut, evenly. Centred, the second one's margin takes a column
+        // and its own gap.
+        let free = less(room, if p.center { 3 + spare % 2 } else { gap })
+        if yw + nw > free {
+            yw = std.num.min(yw, std.num.max((free + 1) / 2, less(free, nw)))
+            nw = std.num.min(nw, free - yw)
+        }
+        draw_button(mut f, x, y, yw, yes, p.val)
+        draw_button(mut f, x + yw + gap, y, nw, no, !p.val)
+    }
+
+    fn key(mut p: Self, k: Key) -> Step {
+        let ch: u32 = k.typed() ?? 0
+        if k.code == Code.Enter { return Step.Done }
+        if k.code == Code.Esc || ch == 'n' || ch == 'N' {
+            p.val = false
+            return Step.Done
+        }
+        if ch == 'y' || ch == 'Y' {
+            p.val = true
+            return Step.Done
+        }
+        if k.code is .Left | .Right | .Tab | .BackTab || ch == 'h' || ch == 'l' { p.val = !p.val }
+        Step.More
+    }
+
+    fn blank_tail(_p: Self) -> bool { false }
+}
+
+/// The button fills its `w` columns, also where a wide character that is cut leaves one over.
+priv fn draw_button(mut f: Frame, x: u64, y: u64, w: u64, label: str, on: bool) {
+    let style = if on { Style { fg: BLACK, bg: GREEN } } else { Style { fg: GRAY, bg: BLACK } }
+    f.line(x, y, w, Line.styled(repeat(" ", w), style))
+    f.line(x, y, w, Line.styled(label, style))
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn press(c: Code) -> Key { Key { code: c } }
+
+priv fn ctl(c: u32) -> Key { Key { code: Code.Char(c), ctrl: true } }
+
+priv fn type_in<P: Prompt>(mut p: P, s: str) {
+    for c in s.chars() { let _ = p.key(press(Code.Char(c))) }
+}
+
+test "filter ranks substrings first" {
+    let items: Vec<str> = ["Europe/Oslo", "Europe/London", "America/Los_Angeles"]
+    assert filter_order(items, "los") == [2] // "oslo" has no l..o..s
+    assert filter_order(items, "eol") == [1, 0, 2] // subsequences, tightest span first
+    assert filter_order(items, "") == [0, 1, 2]
+    assert filter_order(items, "lon") == [1, 2] // London, then L-o-s_A-n-geles
+    assert filter_order(items, "zz").is_empty()
+}
+
+test "text input keeps letters" {
+    let i = Input.new("Username> ", "", false)
+    type_in(mut i, "jkhlgGyn")
+    assert i.key(press(Code.Backspace)) == Step.More
+    assert i.key(press(Code.Enter)) == Step.Done
+    assert i.value() == "jkhlgGy"
+    assert i.key(press(Code.Esc)) == Step.Back
+}
+
+test "filter types letters" {
+    let f = Filter.new("", "", ["Norsk", "English"], 10)
+    type_in(mut f, "j") // no hits; j types, does not move
+    assert f.key(press(Code.Enter)) == Step.More
+    assert f.key(press(Code.Backspace)) == Step.More
+    type_in(mut f, "g")
+    assert f.key(press(Code.Enter)) == Step.Done
+    assert f.picked() == 1
+}
+
+test "a text line edits like bubbles" {
+    let l = TextLine {}
+    for c in "foo bar  baz".chars() { let _ = l.key(press(Code.Char(c)), false) }
+    for _ in 0..3 { let _ = l.key(press(Code.Left), false) }
+    let _ = l.key(ctl('w'), false) // the spaces before the cursor and the word before them
+    assert l.text() == "foo baz" && l.pos == 4
+    let _ = l.key(Key { code: Code.Char('d'), alt: true }, false)
+    assert l.text() == "foo " && l.pos == 4
+    for c in "baz".chars() { let _ = l.key(press(Code.Char(c)), false) }
+    let _ = l.key(Key { code: Code.Left, ctrl: true }, false)
+    assert l.pos == 4
+    let _ = l.key(ctl('k'), false)
+    assert l.text() == "foo "
+    let _ = l.key(press(Code.Home), false)
+    let _ = l.key(press(Code.Delete), false)
+    let _ = l.key(ctl('e'), false)
+    let _ = l.key(press(Code.Char('x')), false)
+    assert l.text() == "oo x"
+    let _ = l.key(press(Code.Left), false)
+    let _ = l.key(ctl('u'), false)
+    assert l.text() == "x" && l.pos == 0
+    let _ = l.key(press(Code.Char('a')), false)
+    assert l.text() == "ax" && l.pos == 1
+    let p = TextLine {}
+    for c in "a b".chars() { let _ = p.key(press(Code.Char(c)), true) }
+    let _ = p.key(ctl('w'), true) // a password has no words
+    assert p.text() == ""
+}
+
+test "filter keys as gum" {
+    // gum filter, probed in tmux on these items: Down Down a -> the third row stays current;
+    // a p Home Ctrl+K -> empty query, the list still "ap"'s (apple, alpha), on alpha.
+    let items: Vec<str> = ["alpha", "banana", "carrot", "date", "apple"]
+    let f = Filter.new("", "", items.clone(), 8)
+    let _ = f.key(press(Code.End)) // the query's end, not the list's
+    let _ = f.key(press(Code.Down))
+    let _ = f.key(press(Code.Down))
+    type_in(mut f, "a")
+    assert f.cur == 2
+    let g = Filter.new("", "", items, 8)
+    type_in(mut g, "ap")
+    let _ = g.key(press(Code.Home))
+    let _ = g.key(ctl('k'))
+    assert g.query.text() == ""
+    assert g.key(press(Code.Enter)) == Step.Done && g.picked() == 0
+    let _ = g.key(press(Code.Down))
+    assert g.key(press(Code.Enter)) == Step.Done && g.picked() == 4
+}
+
+test "confirm keys" {
+    let c = Confirm.new("?", "Yes", "No")
+    assert c.key(press(Code.Right)) == Step.More
+    assert c.key(press(Code.Enter)) == Step.Done && !c.val
+    assert c.key(press(Code.Char('y'))) == Step.Done && c.val
+    assert c.key(press(Code.Esc)) == Step.Done && !c.val
+}
+
+test "choose keys, gum or not" {
+    let c = Choose.new("?", ["a", "b"], 0, 5)
+    let _ = c.key(press(Code.Up))
+    assert c.cur == 1
+    c.gum = false
+    type_in(mut c, "j")
+    assert c.cur == 1
+    let _ = c.key(press(Code.PageUp))
+    let _ = c.key(ctl('p'))
+    assert c.cur == 1
+    type_in(mut c, "k")
+    let _ = c.key(press(Code.Up))
+    assert c.cur == 0
+    assert c.key(press(Code.Esc)) == Step.Back
+}
+
+test "the summary table" {
+    let t = table_lines([("Field", "Value"), ("User", "jonny")])
+    let f = Frame.new(17, 5)
+    f.lines(f.area(), t)
+    assert f.text(0) == "╭───────┬───────╮"
+    assert f.text(3) == "│ User  │ jonny │"
+    assert t.len() == 5
+}

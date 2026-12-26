@@ -1,0 +1,428 @@
+/// The disk screens (disk_form, install_mode_form, confirm_disk_overwrite / select_installation)
+/// and what they list: lsblk's tree, the install candidates and each disk's description. Ported
+/// from wizard-rs `src/disk.rs`.
+namespace wizard
+
+pub struct Dev {
+    pub name: str,
+    typ: str,
+    size: i64,
+    rm: bool,
+    tran: str,
+    vendor: str,
+    model: str,
+    fstype: str,
+    mountpoint: str,
+    /// The names of the device and all under it: how the boot medium's disk is found.
+    names: Vec<str>,
+    /// The partitions under it at any depth, as get_disk_info lists them: "ext4(/)".
+    parts: Vec<str>,
+}
+
+/// lsblk -J prints numbers and booleans as strings or JSON values depending on its version.
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    match x {
+        std.json.Value.Str { value } => std.text.trim(value),
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Bool { value } => "$value",
+        _ => "",
+    }
+}
+
+priv fn number(s: str) -> i64 {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+priv fn dev_from(v: std.json.Value) -> Dev {
+    let rm = jstr(v, "rm")
+    let d = Dev {
+        name: jstr(v, "name"),
+        typ: jstr(v, "type"),
+        size: number(jstr(v, "size")),
+        rm: rm == "true" || rm == "1",
+        tran: jstr(v, "tran"),
+        vendor: jstr(v, "vendor"),
+        model: jstr(v, "model"),
+        fstype: jstr(v, "fstype"),
+        mountpoint: jstr(v, "mountpoint"),
+        names: [],
+        parts: [],
+    }
+    d.names.push(d.name.clone())
+    for c in devs_in(v, "children") {
+        if c.typ == "part" {
+            let fs = if c.fstype.is_empty() { "unknown" } else { c.fstype.clone() }
+            d.parts.push(if c.mountpoint.is_empty() { fs } else { "$fs(${c.mountpoint})" })
+        }
+        for n in c.names { d.names.push(n.clone()) }
+        for p in c.parts { d.parts.push(p.clone()) }
+    }
+    d
+}
+
+/// The devices in the list at `key`.
+priv fn devs_in(v: std.json.Value, key: str) -> Vec<Dev> {
+    let out: Vec<Dev> = []
+    if v.get_view(key) is .Some(list) {
+        if list is std.json.Value.List { items } {
+            for i in 0..items.len() { out.push(dev_from(items.get(i))) }
+        }
+    }
+    out
+}
+
+const LSBLK_COLS: str = "NAME,TYPE,SIZE,RM,TRAN,VENDOR,MODEL,PKNAME,FSTYPE,MOUNTPOINT,PTTYPE"
+
+/// There is nothing to install to, and why.
+pub struct NoDisks {
+    pub why: str,
+}
+
+/// install_disk_candidates for this machine (or `fixture`), with the message to exit on
+/// when lsblk fails or there is nothing to install to.
+pub fn disks(fixture: str, t: Catalog) -> Vec<Dev> needs { Machine } fails { NoDisks } {
+    let devs = read_disks(fixture)?
+    let found = candidates(devs, if fixture.is_empty() { boot_disk(devs) } else { "" })
+    if found.is_empty() { fail NoDisks { why: t.t("disk.none", []) } }
+    found
+}
+
+/// One lsblk run for the whole tree, where get_disk_info runs four per disk.
+priv fn read_disks(fixture: str) -> Vec<Dev> needs { Machine } fails { NoDisks } {
+    let text = if fixture.is_empty() {
+        let .Some(r) = capture(cmd("lsblk", ["-J", "-b", "-p", "-o", LSBLK_COLS])) else {
+            fail NoDisks { why: "lsblk: can't run it" }
+        }
+        r.out
+    } else {
+        let .Some(s) = read_text(fixture) else { fail NoDisks { why: "lsblk: can't read $fixture" } }
+        s
+    }
+    try {
+        devs_in(std.json.Value.parse(text)?, "blockdevices")
+    } catch {
+        std.json.Bad { .. } => fail NoDisks { why: "lsblk: not JSON" },
+    }
+}
+
+priv fn is_disk_name(n: str) -> bool {
+    for p in ["/dev/sd", "/dev/hd", "/dev/vd", "/dev/nvme", "/dev/mmcblk", "/dev/xv"] {
+        if n.starts_with(p) { return true }
+    }
+    false
+}
+
+/// The index after the digits of `s` from `at`.
+priv fn past_digits(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && digit_byte(s.byte(i)) { i += 1 }
+    i
+}
+
+/// /dev/mmcblkN(bootN|rpmb)
+priv fn is_mmc_aux(n: str) -> bool {
+    let base = "/dev/mmcblk"
+    if !n.starts_with(base) { return false }
+    let at = past_digits(n, base.len())
+    if at == base.len() { return false }
+    let rest = "${n[at..]}"
+    rest == "rpmb" || (rest.starts_with("boot") && rest.len() > 4 && past_digits(rest, 4) == rest.len())
+}
+
+/// install_disk_candidates: internal disks first, then lsblk order, minus the boot media.
+priv fn candidates(devs: Vec<Dev>, exclude: str) -> Vec<Dev> needs { std.sys.Fs } {
+    let inside: Vec<Dev> = []
+    let outside: Vec<Dev> = []
+    for d in devs {
+        if d.typ != "disk" || d.size <= 0 || d.name == exclude { continue }
+        if !is_disk_name(d.name) || is_mmc_aux(d.name) { continue }
+        let devtype = read_text("/sys/block/${d.name[5..]}/device/type") ?? ""
+        if d.rm || d.tran == "usb" || std.text.trim(devtype) == "SD" {
+            outside.push(d.clone())
+        } else {
+            inside.push(d.clone())
+        }
+    }
+    for d in move outside { inside.push(d) }
+    inside
+}
+
+/// lsblk's human size (-dno SIZE): binary units, one decimal, ".0" dropped.
+priv fn human_size(b: i64) -> str {
+    let units = ["B", "K", "M", "G", "T", "P"]
+    let unit: i64 = 1
+    let i: u64 = 0
+    while b / unit >= 1024 && i < 5 {
+        unit *= 1024
+        i += 1
+    }
+    // tenths, a half going to the even one
+    let whole = b / unit
+    let tenths = b % unit * 10 / unit
+    let left = b % unit * 10 % unit
+    if left * 2 > unit || (left * 2 == unit && tenths % 2 == 1) { tenths += 1 }
+    if tenths == 10 {
+        whole += 1
+        tenths = 0
+    }
+    if tenths == 0 { "$whole${units[i]}" } else { "$whole.$tenths${units[i]}" }
+}
+
+/// get_disk_info: "/dev/sda (119.2G) - SAMSUNG SSD PM830 [ext4(/), swap]".
+priv fn disk_info(d: Dev) -> str {
+    let label = if d.model.is_empty() {
+        d.vendor.clone()
+    } else if d.vendor.is_empty() || d.model.contains(d.vendor) {
+        d.model.clone()
+    } else {
+        "${d.vendor} ${d.model}"
+    }
+    let s = "${d.name} (${human_size(d.size)})"
+    if !label.is_empty() { s.push(" - $label") }
+    if !d.parts.is_empty() { s.push(" [${std.text.join(d.parts, ", ")}]") }
+    s
+}
+
+/// largest_free_region: parted's free list; none means a full disk install.
+priv fn has_free_region(disk: str, over: str) -> bool needs { std.sys.Process } {
+    if over != "auto" { return over == "yes" }
+    let .Some(r) = capture(cmd("parted", ["-ms", disk.clone(), "unit", "B", "print", "free"])) else { return false }
+    r.ok && free_listed(r.out)
+}
+
+/// A `1:17408B:1048575B:1031168B:free;` line with a size.
+priv fn free_listed(out: str) -> bool {
+    for l in std.text.lines(out) {
+        let f = std.text.trim_matches(l, ";").split(":")
+        if f.len() >= 5 && f[f.len() - 1] == "free" && number(std.text.trim_matches(f[3], "B")) > 0 { return true }
+    }
+    false
+}
+
+priv fn uefi(over: str) -> bool needs { std.sys.Fs } {
+    if over != "auto" { return over == "yes" }
+    try {
+        std.sys.Fs.exists("/sys/firmware/efi")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The disk the installer itself runs from, or "".
+priv fn boot_disk(devs: Vec<Dev>) -> str needs { std.sys.Process } {
+    let .Some(r) = capture(cmd("findmnt", ["-no", "SOURCE", "/run/archiso/bootmnt"])) else { return "" }
+    let want = std.text.trim(r.out)
+    if want.is_empty() { return "" }
+    for d in devs {
+        if d.names.contains(want) { return d.name.clone() }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- screens
+
+/// What the disk screens settle on.
+pub struct Install {
+    pub disk: str,
+    /// install_target: full_disk or free_space
+    pub target: str,
+    /// the one candidate disk, picked without a list (the configurator's only_disk)
+    pub only: bool,
+}
+
+/// select_installation and what it works from.
+pub struct Select {
+    pub t: Catalog,
+    pub disks: Vec<Dev>,
+    /// -uefi and -free: auto, yes or no
+    pub uefi: str,
+    pub free: str,
+    /// the installer's language, for the notice command
+    pub language: str,
+    /// The firmware notice, asked for once and shown on every confirm.
+    pub firmware: Option<Vec<Say>> = .None,
+}
+
+/// A huh-style list under one paragraph of text: the cursor stops at the ends.
+priv fn select(mut ui: Ui, text: str, title: str, move items: Vec<str>, cur: u64) -> u64
+    needs { Machine } fails { Stop }
+{
+    let n = items.len()
+    let c = Choose.new(title, items, cur, n)
+    c.gum = false
+    ui.run([Say { text: text.clone() }], mut c)?
+    c.cur
+}
+
+/// select_installation: the disk, then its mode and the overwrite confirm, until one of
+/// them settles it. Fails Back for a "No" to overwriting the only disk, Sig for Ctrl+C.
+pub fn Select.run(mut s: Select, mut ui: Ui) -> Install needs { Machine } fails { Stop } {
+    let only = s.disks.len() == 1
+    let i: u64 = 0
+    loop {
+        i = s.disk_form(mut ui, i)?
+        let disk = s.disks[i].name.clone()
+        loop {
+            let (target, asked) = s.install_mode_form(mut ui, disk, only)?
+            if target == "other_disk" { break }
+            // run_partition_decide is out of the prototype's scope
+            if target == "free_space" || s.confirm_overwrite(mut ui, i, only)? {
+                return Install { disk, target, only }
+            }
+            // "No" goes back to the mode picker, else to the disk list; with neither to go
+            // back to, it gives up
+            if !asked {
+                if only { fail Stop.Back }
+                break
+            }
+        }
+    }
+}
+
+/// disk_form: the picked disk's index. A single candidate is not asked about; Esc asks again.
+priv fn Select.disk_form(s: Select, mut ui: Ui, cur: u64) -> u64 needs { Machine } fails { Stop } {
+    if s.disks.len() == 1 { return 0 }
+    loop {
+        let items: Vec<str> = []
+        for d in s.disks { items.push(disk_info(d)) }
+        try {
+            return select(mut ui, s.t.t("disk.intro", []), s.t.t("disk.header", []), items, cur)?
+        } catch {
+            Stop.Back => {}
+            Stop.Sig => fail Stop.Sig,
+        }
+    }
+}
+
+/// install_mode_form: the install target and whether it was asked for. Esc is "other_disk".
+priv fn Select.install_mode_form(s: Select, mut ui: Ui, disk: str, only: bool) -> (str, bool)
+    needs { Machine } fails { Stop }
+{
+    // requires_full_disk_install: no partition table or no free region
+    if !has_free_region(disk, s.free) { return ("full_disk", false) }
+    // free space is UEFI-only; a single choice is no choice
+    let targets: Vec<str> = ["full_disk"]
+    let items: Vec<str> = [s.t.t("mode.fullDisk", [])]
+    if uefi(s.uefi) {
+        targets.push("free_space")
+        items.push(s.t.t("mode.freeSpace", []))
+    }
+    if !only {
+        targets.push("other_disk")
+        items.push(s.t.t("mode.otherDisk", []))
+    }
+    if targets.len() == 1 { return ("full_disk", false) }
+    try {
+        let i = select(mut ui, s.t.t("mode.intro", []), s.t.t("mode.header", [disk.clone()]), items, 0)?
+        (targets[i].clone(), true)
+    } catch {
+        Stop.Back => ("other_disk", true),
+        Stop.Sig => fail Stop.Sig,
+    }
+}
+
+/// confirm_disk_overwrite's notices, from the configurator (`$OMARCHY_DISK_NOTICE`, its
+/// --disk-notice): `fw\t…` lines (the first in red, as render_firmware_notice), then
+/// `warn\t…` (red) and `detail\t…` for a shared ESP. The firmware lines are staged once,
+/// into `firmware`. Returns the lines and whether the ESP is shared.
+priv fn Select.notices(mut s: Select, disk: str, only: bool) -> (Vec<Say>, bool) needs { Machine } {
+    let lines: Vec<Say> = []
+    let program = env_or("OMARCHY_DISK_NOTICE", "")
+    if program.is_empty() { return (lines, false) }
+    let ask = if s.firmware.is_none() { "1" } else { "0" }
+    // env(1) sets the three variables over this process's own environment
+    let c = cmd("env", [
+        "language=${s.language}",
+        "only_disk=$only",
+        "OMARCHY_NOTICE_FIRMWARE=$ask",
+        program,
+        "--disk-notice",
+        disk.clone(),
+    ])
+    let out = if capture(c) is .Some(r) { r.out.clone() } else { "" }
+    let fw: Vec<Say> = []
+    let warn: Vec<Say> = []
+    for l in std.text.lines(out) {
+        let .Some(tab) = (try l.find("\t")).ok() else { continue }
+        let text = "${l[tab + 1..]}"
+        match "${l[..tab]}" {
+            "fw" => fw.push(Say { text, color: if fw.is_empty() { RED } else { NORMAL } }),
+            "warn" => warn.push(Say { text, color: RED }),
+            "detail" => warn.push(Say { text }),
+            _ => {}
+        }
+    }
+    if s.firmware.is_none() {
+        if !fw.is_empty() { fw.push(Say { text: "" }) }
+        s.firmware = .Some(fw)
+    }
+    if s.firmware is .Some(staged) {
+        for l in staged { lines.push(l.clone()) }
+    }
+    let shared = !warn.is_empty()
+    for l in move warn { lines.push(l) }
+    if shared { lines.push(Say { text: "" }) }
+    (lines, shared)
+}
+
+/// confirm_disk_overwrite, under its notices. Esc is "No".
+priv fn Select.confirm_overwrite(mut s: Select, mut ui: Ui, i: u64, only: bool) -> bool
+    needs { Machine } fails { Stop }
+{
+    let name = s.disks[i].name.clone()
+    let (intro, shared) = s.notices(name, only)
+    intro.push(Say { text: s.t.t("overwrite.warning", []) })
+    let c = Confirm.new(
+        s.t.t("overwrite.prompt", [disk_info(s.disks[i])]),
+        s.t.t("install.yes", []),
+        s.t.t("common.change", []),
+    )
+    c.center = true
+    // gum confirm --default=false under a shared-ESP warning
+    c.val = !shared
+    ui.run(intro, mut c)?
+    c.val
+}
+
+// ---------------------------------------------------------------- tests
+
+test "sizes read as lsblk's" {
+    assert human_size(128_035_676_160) == "119.2G"
+    assert human_size(32_010_928_128) == "29.8G"
+    assert human_size(1_073_741_824) == "1G"
+    assert human_size(512) == "512B"
+    assert human_size(1_048_575) == "1024K"
+    assert human_size(9_223_372_036_854_775_807) == "8192P"
+}
+
+const TREE: str = r#"{"blockdevices": [
+    {"name": "/dev/sda", "type": "disk", "size": 128035676160, "rm": false, "vendor": "ATA     ", "model": "SAMSUNG SSD PM830", "children": [
+        {"name": "/dev/sda1", "type": "part", "size": "1", "fstype": "vfat", "mountpoint": "/boot"},
+        {"name": "/dev/sda2", "type": "part", "children": [{"name": "/dev/mapper/root", "type": "crypt"}]}
+    ]},
+    {"name": "/dev/mmcblk0boot0", "type": "disk", "size": "4194304"},
+    {"name": "/dev/loop0", "type": "loop", "size": 1}
+]}"#
+
+test "a disk's description and what it holds" {
+    let devs = devs_in(std.json.Value.parse(TREE)?, "blockdevices")
+    assert devs.len() == 3
+    assert disk_info(devs[0]) == "/dev/sda (119.2G) - ATA SAMSUNG SSD PM830 [vfat(/boot), unknown]"
+    assert devs[0].names.contains("/dev/mapper/root")
+}
+
+test "mmc's boot and rpmb devices are no disks" {
+    assert is_mmc_aux("/dev/mmcblk0boot0") && is_mmc_aux("/dev/mmcblk0rpmb")
+    assert !is_mmc_aux("/dev/mmcblk0") && !is_mmc_aux("/dev/mmcblk0boot")
+}
+
+test "parted's free list" {
+    assert free_listed("BYT;\n/dev/sda:1B:scsi:512:512:gpt:X:;\n1:17408B:1048575B:1031168B:free;\n")
+    assert !free_listed("BYT;\n1:17408B:1048575B:0B:free;\n1:1B:2B:1B:ext4::;\n")
+}
