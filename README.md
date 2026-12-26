@@ -1,6 +1,6 @@
 # omarchy-wizard-blood
 
-A [Blood](https://github.com/anomalyco/blood) port of `omarchy-wizard-rs` (`~/Work/wizard-rs`), the
+A [Blood](https://github.com/anomalyco/blood) port of [omarchy-wizard-rs](https://github.com/hegjon/wizard-rs), the
 prompt flow of the Omarchy ISO installer: greeter, language, keyboard, user form, summary, disk
 screens and the two JSON files. Same flags, environment, catalogs, screens, keys, stdout and exit
 codes; wizard-rs's README and PORT-NOTES.md describe them.
