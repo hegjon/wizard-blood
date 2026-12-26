@@ -16,6 +16,8 @@ printf 'Africa/Abidjan\nAmerica/New_York\nEurope/Athens\nEurope/Oslo\nUTC\n' >"$
 echo '{"timezone":"Europe/Athens"}' >"$tmp/preset-tz.json"
 echo '{"language":"en","keyboard":"English (US)","timezone":"Europe/Oslo"}' >"$tmp/preset-all.json"
 T() { tmux -L ${SOCK:-wzb} "$@"; }
+# Not part of the captured cells: a cursor left visible is a stray block on a real console.
+cursor() { T display-message -p -t w '### cursor visible: #{cursor_flag}'; }
 
 # run NAME SIZE "ENV" "ARGS" KEY...   (SIZE = COLSxROWS)
 run() {
@@ -25,10 +27,10 @@ run() {
   T new-session -d -s w -x "${size%x*}" -y "${size#*x}" \
     "env $env $bin $args >$o 2>$o.err; echo EXIT=\$? >>$o; sleep 30"
   sleep 0.5
-  { echo "### start"; T capture-pane -p -e -t w; } >"$f"
+  { echo "### start"; T capture-pane -p -e -t w; cursor; } >"$f"
   for k in "$@"; do
     T send-keys -t w "$k"; sleep 0.25
-    { echo "### after $k"; T capture-pane -p -e -t w; } >>"$f"
+    { echo "### after $k"; T capture-pane -p -e -t w; cursor; } >>"$f"
   done
   sleep 0.4
   { echo "### stdout"; sed -E 's/^password_hash=.*/password_hash=HASH/' "$o"; echo "### stderr"; cat "$o.err"; } >>"$f"

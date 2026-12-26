@@ -411,9 +411,10 @@ pub fn Term.draw(mut t: Term, move f: Frame) needs { Machine } {
     t.shown = f
 }
 
-/// Clears the screen, whatever was drawn on it behind this program's back.
+/// Clears the screen, whatever was drawn on it behind this program's back, and hides the cursor
+/// again: ttfx shows it when it ends.
 pub fn Term.clear(mut t: Term) needs { Machine } {
-    t.write("\x1b[0m\x1b[H\x1b[2J")
+    t.write("\x1b[?25l\x1b[0m\x1b[H\x1b[2J")
     t.shown = Frame.new(t.shown.w, t.shown.h)
 }
 
