@@ -5,7 +5,7 @@
 set -u
 cd "$(dirname "$0")/.."
 CONF=${CONF:-$HOME/Work/omarchy-iso-quattro/configs/airootfs/root/configurator}
-BIN=${BIN:-omarchy-wizard-blood}
+BIN=${BIN:-./omarchy-wizard-blood}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
