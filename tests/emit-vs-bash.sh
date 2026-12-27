@@ -1,6 +1,7 @@
 #!/bin/bash
 # Parity: the configurator's own JSON code (cut live out of the configurator, not from ref/) vs
-# `omarchy-wizard-blood emit`, over a set of answer cases. Prints one line per case; exit 1 on a diff.
+# `omarchy-wizard-blood emit`, over a set of answer cases: same keys in the same order, same values.
+# Prints one line per case; exit 1 on a diff.
 set -u
 cd "$(dirname "$0")/.."
 CONF=${CONF:-$HOME/Work/omarchy-iso-quattro/configs/airootfs/root/configurator}
@@ -57,11 +58,22 @@ run() { # name target, answers from the environment
   bash_side "$target" >"$work/bash.out" 2>&1
   "$BIN" emit "$target" >"$work/blood.out" 2>&1
   n=$((n + 1))
-  if cmp -s "$work/bash.out" "$work/blood.out"; then
-    echo "same  $name ($(wc -c <"$work/blood.out") bytes)"
+  values "$work/bash.out" >"$work/bash.cmp" 2>&1; values "$work/blood.out" >"$work/blood.cmp" 2>&1
+  if cmp -s "$work/bash.cmp" "$work/blood.cmp"; then
+    echo "same  $name"
   else
-    fails=$((fails + 1)); echo "DIFF  $name"; diff "$work/bash.out" "$work/blood.out" | head -20
+    fails=$((fails + 1)); echo "DIFF  $name"; diff "$work/bash.cmp" "$work/blood.cmp" | head -20
   fi
+}
+# The headings, and both objects laid out by jq: values and key order count, line breaks don't.
+values() {
+  grep '^User ' "$1"
+  grep -v '^User ' "$1" | jq "${fix:-.}" || echo "$1: not JSON"
+}
+# The configurator's `echo -n "$password"` takes a password like -n as an option and writes "".
+# wizard-rs copies that, this port writes the password: with it filled in, both must be the same.
+run_eaten() {
+  fix='(.. | objects | select(has("encryption_password"))).encryption_password |= (if . == "" then env.password else . end)' run "$@"
 }
 
 export language=en keyboard=us keyboard_label="English (US)" keyboard_input_method=none keyboard_xkb_layout=
@@ -88,8 +100,8 @@ language=ko keyboard=us keyboard_label=Korean keyboard_input_method=hangul keybo
 keyboard_input_method= run "empty input method -> none" free_space
 disk_size=8589934591 run "odd disk size" full_disk
 password='pa"ss\wo$rd `x` ø 😀	tab' username='a_b-c$' run "hostile password" full_disk
-password='-neE' run "password -neE" full_disk
-password='-n' run "password -n (echo eats it)" full_disk
+password='-neE' run_eaten "password -neE (bash's echo eats it)" full_disk
+password='-n' run_eaten "password -n (bash's echo eats it)" full_disk
 password='' run "empty password" full_disk
 timezone='America/Argentina/Buenos_Aires' hostname=omarchy run "long timezone" free_space
 

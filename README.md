@@ -8,7 +8,8 @@ codes; wizard-rs's README and PORT-NOTES.md describe them.
 No packages: ratatui, crossterm, serde_json, unicode-width and libc are replaced by `term.blood`
 (cells, diffing, key parsing, the tty) and Blood's standard library.
 
-**Status:** prototype. Not wired into the configurator, not run on a real console yet.
+**Status:** prototype, not wired into the configurator. The x86_64 build has been run next to wizard-rs
+under kmscon on a ThinkPad T440s and T490, with matching screens and exit codes.
 
 ## Build
 
@@ -18,8 +19,8 @@ tools/build-static.sh                   # static musl: dist/omarchy-wizard-blood
 ```
 
 `build-static.sh` downloads Debian's musl-dev (and arm64 libgcc) into `.sysroot/` once.
-`templates.blood` is generated from `templates/` and `ref/`: run `tools/gen-templates.py` after
-changing them.
+`templates.blood` is generated from `ref/keyboard-layouts.sh`: run `tools/gen-templates.py` after
+changing it.
 
 ## Tests
 
@@ -37,6 +38,12 @@ checkouts.
 
 ## Differences from wizard-rs
 
+- The JSON files are built with `std.json` instead of the configurator's heredocs: same keys, order and
+  values, but short objects take several lines. A change to the configurator's JSON has to be made in
+  `emit.blood`; `tests/emit-vs-bash.sh` finds it.
+- A password like `-n` or `-neE` is written as typed. The configurator and wizard-rs write an empty one,
+  because `echo -n "$password"` takes it as an option.
+- A `"` or `\` in any answer is escaped, not only in the username and passwords.
 - An OS error is worded without Rust's `(os error 2)`.
 - With one row left under the logo, the overwrite confirm shows its buttons; wizard-rs shows nothing.
 - `timedatectl` and `curl` run side by side in the background instead of one after the other.
@@ -60,7 +67,7 @@ checkouts.
 
 MIT, see [LICENSE](LICENSE).
 
-`i18n/`, `templates/` and the configurator parts of `ref/` are copied from
+`i18n/` and the configurator parts of `ref/` are copied from
 [omarchy-iso](https://github.com/omacom-io/omarchy-iso) (MIT, Copyright (c) 2026 Anton Hvornum).
 `ref/setup-form.part.sh`, `ref/sf-prompts.sh` and `ref/keyboard-layouts.sh` come from
 [omarchy](https://github.com/basecamp/omarchy) (MIT, Copyright (c) David Heinemeier Hansson).

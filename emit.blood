@@ -1,10 +1,6 @@
-/// user_configuration.json and user_credentials.json, byte for byte as the configurator writes
-/// them. Ported from wizard-rs `src/emit.rs`.
-///
-/// The JSON is not rebuilt by hand: templates/*.in are the configurator's own heredocs, and
-/// `expand` does what bash does to an unquoted heredoc that holds no backslash, backtick or $( ):
-/// `$name` and `${name:-default}` replaced, values not rescanned. tests/emit-vs-bash.sh runs the
-/// bash functions and this side by side and diffs them.
+/// user_configuration.json and user_credentials.json: the configurator's keys, order and values,
+/// built with std.json. wizard-rs `src/emit.rs` expands the configurator's own heredocs instead, so
+/// line breaks differ. tests/emit-vs-bash.sh compares both files with what the bash functions write.
 namespace wizard
 
 pub const MIB: i64 = 1_048_576
@@ -49,159 +45,212 @@ pub enum Target {
     FreeSpace { disk: str, plan: FreePlan },
 }
 
-pub struct EmitError {
-    pub why: str,
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn flag(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn num(n: i64) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+priv fn list(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in items { out.push(x.clone()) }
+    .List { items: out }
 }
 
-priv fn ident_byte(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '_'
+priv fn texts(items: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in items { out.push(text(x)) }
+    .List { items: out }
 }
 
-priv fn need(vars: Map<str, str>, name: str) -> str fails { EmitError } {
-    if vars.lookup(name) is .Some(v) { v } else { fail EmitError { why: "template variable $name unset" } }
+priv fn obj(members: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for m in members { o.push(m.0, m.1) }
+    o.finish()
 }
 
-/// bash's expansion of an unquoted heredoc body without \, ` or $( ).
-pub fn expand(tpl: str, vars: Map<str, str>) -> str fails { EmitError } {
-    let out = ""
-    let at: u64 = 0
-    while at < tpl.len() {
-        let hit = tpl.find_from("$$", at) ?? tpl.len()
-        out.push(tpl[at..hit])
-        if hit == tpl.len() { break }
-        at = hit + 1
-        if at < tpl.len() && tpl.byte(at) == '{' {
-            let end = tpl.find_from("}", at) ?? tpl.len()
-            if end == tpl.len() { fail EmitError { why: "unclosed $${" } }
-            let body: view str = tpl[at + 1..end]
-            let cut = body.find(":-") ?? body.len()
-            let v = need(vars, body[..cut])?
-            if v.is_empty() && cut < body.len() { out.push(body[cut + 2..]) } else { out.push(v) }
-            at = end + 1
-        } else {
-            let end = at
-            while end < tpl.len() && ident_byte(tpl.byte(end)) { end += 1 }
-            if end == at { out.push("$$") } else { out.push(need(vars, tpl[at..end])?) }
-            at = end
-        }
-    }
-    out
+/// As the configurator's files: four spaces, `jq -a`'s ASCII.
+priv fn pretty(v: std.json.Value) -> str {
+    let s = std.json.encode_pretty_with(v, std.json.PrettyOptions { indent: 4, escape_non_ascii: true })
+    "$s\n"
 }
 
-priv fn push_u16_escape(mut o: str, u: u32) {
-    o.push("\\u")
-    std.text.push_hex_u64(mut o, u.to_u64(), 4)
+/// The disk screen's answer: one compact line on stdout.
+pub fn disk_answer(disk: str, target: str) -> str {
+    let s = std.json.encode(obj([("disk", text(disk)), ("install_target", text(target))]))
+    "$s\n"
 }
 
-/// `echo -n "$s" | jq -Rsa`: a JSON string with everything outside printable ASCII escaped.
-/// echo takes a lone "-n", "-e", "-neE"... as its options and prints nothing; so does this.
-pub fn jq_rsa(s: str) -> str {
-    let o = "\""
-    if !echo_option(s) {
-        for c in s.chars() {
-            if c == '"' {
-                o.push("\\\"")
-            } else if c == '\\' {
-                o.push("\\\\")
-            } else if c == 8 {
-                o.push("\\b")
-            } else if c == '\t' {
-                o.push("\\t")
-            } else if c == '\n' {
-                o.push("\\n")
-            } else if c == 12 {
-                o.push("\\f")
-            } else if c == '\r' {
-                o.push("\\r")
-            } else if c >= 0x10000 {
-                push_u16_escape(mut o, 0xd800 + ((c - 0x10000) >> 10))
-                push_u16_escape(mut o, 0xdc00 + ((c - 0x10000) & 0x3ff))
-            } else if c < 0x20 || c >= 0x7f {
-                push_u16_escape(mut o, c)
-            } else {
-                std.text.push_char(mut o, c)
-            }
-        }
-    }
-    o.push("\"")
-    o
-}
-
-priv fn echo_option(s: str) -> bool {
-    if s.len() < 2 || s.byte(0) != '-' { return false }
-    for i in 1..s.len() {
-        let b = s.byte(i)
-        if b != 'n' && b != 'e' && b != 'E' { return false }
-    }
-    true
-}
-
-priv fn custom_servers(arch: str) -> str {
-    if arch == "aarch64" {
-        r#"            {"url": "https://arm-mirror.omarchy.org/$arch/$repo"}"#
+priv fn servers(arch: str) -> std.json.Value {
+    let urls: Vec<str> = if arch == "aarch64" {
+        [r"https://arm-mirror.omarchy.org/$arch/$repo"]
     } else {
-        r#"            {"url": "https://mirror.omarchy.org/$repo/os/$arch"},
-            {"url": "https://mirror.rackspace.com/archlinux/$repo/os/$arch"},
-            {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}"#
+        [
+            r"https://mirror.omarchy.org/$repo/os/$arch",
+            r"https://mirror.rackspace.com/archlinux/$repo/os/$arch",
+            r"https://geo.mirror.pkgbuild.com/$repo/os/$arch",
+        ]
     }
+    let out = std.buf.new<std.json.Value>()
+    for u in urls { out.push(obj([("url", text(u))])) }
+    .List { items: out }
 }
 
-pub fn user_configuration(a: Answers, b: Build, t: Target) -> str fails { EmitError } {
-    let v: Map<str, str> = Map.new()
-    v.insert("keyboard_input_method", a.keyboard_input_method.clone())
-    v.insert("keyboard_xkb_layout", a.keyboard_xkb_layout.clone())
-    v.insert("language", a.language.clone())
-    v.insert("defer_provisioning", "${a.defer_provisioning}")
-    v.insert("limine_efi_binary", if b.arch == "aarch64" { "limine_aa64.efi" } else { "limine_x64.efi" })
-    v.insert("kernel_choice", b.kernel.clone())
-    v.insert("hostname", a.hostname.clone())
-    v.insert("timezone", a.timezone.clone())
-    v.insert("keyboard", a.keyboard.clone())
-    v.insert("archinstall_custom_servers", custom_servers(b.arch))
-    v.insert("OMARCHY_SETTINGS_PACKAGE", b.settings_package.clone())
-    v.insert("OMARCHY_RUNTIME_PACKAGE", b.runtime_package.clone())
+priv fn bytes_at(n: i64) -> std.json.Value {
+    obj([("sector_size", obj([("unit", text("B")), ("value", num(512))])), ("unit", text("B")), ("value", num(n))])
+}
+
+priv fn subvolume(mountpoint: str, name: str) -> std.json.Value {
+    obj([("mountpoint", text(mountpoint)), ("name", text(name))])
+}
+
+priv const ROOT_ID: str = "8c2c2b92-1070-455d-b76a-56263bab24aa"
+
+priv fn full_disk_config(a: Answers, disk: str, size: i64) -> std.json.Value {
+    let boot_size = 2 * GIB
+    let main_start = boot_size + MIB
+    let main_size = size / MIB * MIB - main_start - MIB
+    let boot = obj([
+        ("btrfs", list([])),
+        ("dev_path", .Null),
+        ("flags", texts(["boot", "esp"])),
+        ("fs_type", text("fat32")),
+        ("mount_options", list([])),
+        ("mountpoint", text("/boot")),
+        ("obj_id", text("ea21d3f2-82bb-49cc-ab5d-6f81ae94e18d")),
+        ("size", bytes_at(boot_size)),
+        ("start", bytes_at(MIB)),
+        ("status", text("create")),
+        ("type", text("primary")),
+    ])
+    let root = obj([
+        ("btrfs", list([
+            subvolume("/", "@"),
+            subvolume("/home", "@home"),
+            subvolume("/var/log", "@log"),
+            subvolume("/var/cache/pacman/pkg", "@pkg"),
+        ])),
+        ("dev_path", .Null),
+        ("flags", list([])),
+        ("fs_type", text("btrfs")),
+        ("mount_options", texts(["noatime", "compress=zstd:1"])),
+        ("mountpoint", .Null),
+        ("obj_id", text(ROOT_ID)),
+        ("size", bytes_at(main_size)),
+        ("start", bytes_at(main_start)),
+        ("status", text("create")),
+        ("type", text("primary")),
+    ])
+    let enc = std.json.object()
+    enc.push("encryption_type", text("luks"))
+    enc.push("lvm_volumes", list([]))
+    enc.push("iter_time", num(2000))
+    enc.push("partitions", texts([ROOT_ID]))
+    if !a.defer_provisioning { enc.push("encryption_password", text(a.password)) }
+    obj([
+        ("config_type", text("default_layout")),
+        ("device_modifications", list([
+            obj([("device", text(disk)), ("partitions", list([boot, root])), ("wipe", flag(true))]),
+        ])),
+        ("disk_encryption", enc.finish()),
+    ])
+}
+
+priv fn omarchy_install(a: Answers, b: Build, t: Target) -> std.json.Value {
+    let o = std.json.object()
+    o.push("input_method", text(if a.keyboard_input_method.is_empty() { "none" } else { a.keyboard_input_method }))
+    o.push("input_xkb_layout", text(a.keyboard_xkb_layout))
+    o.push("language", text(a.language))
+    if t is .FullDisk { .. } {
+        o.push("mode", text("full_disk"))
+        o.push("defer_provisioning", flag(a.defer_provisioning))
+    } else {
+        o.push("mode", text("protected"))
+    }
+    o.push("target_mount", text("/mnt"))
+    o.push("boot", obj([
+        ("esp_mount", text("/boot")),
+        ("esp_path", text("/EFI/limine")),
+        ("efi_binary", text(if b.arch == "aarch64" { "limine_aa64.efi" } else { "limine_x64.efi" })),
+        ("enable_fallback", flag(true)),
+    ]))
     match t {
-        .FullDisk { disk, size } => {
-            let boot_size = 2 * GIB
-            let main_start = boot_size + MIB
-            let main_size = size / MIB * MIB - main_start - MIB
-            let line = if a.defer_provisioning {
-                ""
-            } else {
-                ",\n            \"encryption_password\": ${jq_rsa(a.password)}"
-            }
-            let ev: Map<str, str> = Map.new()
-            ev.insert("encryption_password_line", line)
-            // $(cat <<EOF) drops the trailing newlines
-            let enc = expand(DISK_ENCRYPTION, ev)?
-            let keep = enc.len()
-            while keep > 0 && enc.byte(keep - 1) == '\n' { keep -= 1 }
-            v.insert("disk", disk.clone())
-            v.insert("boot_partition_size", "$boot_size")
-            v.insert("boot_partition_start", "$MIB")
-            v.insert("main_partition_size", "$main_size")
-            v.insert("main_partition_start", "$main_start")
-            v.insert("disk_encryption_config", "${enc[..keep]}")
-            expand(FULL_DISK, v)?
-        }
+        .FullDisk { .. } => o.push("storage", obj([("kernel", text(b.kernel))])),
         .FreeSpace { disk, plan } => {
-            v.insert("disk", disk.clone())
-            v.insert("needs_mklabel", "${plan.needs_mklabel}")
-            v.insert("EFI_START_B", "${plan.efi_start_b}")
-            v.insert("EFI_END_B", "${plan.efi_end_b}")
-            v.insert("ROOT_START_B", "${plan.root_start_b}")
-            v.insert("ROOT_END_B", "${plan.root_end_b}")
-            expand(FREE_SPACE, v)?
+            o.push("storage", obj([
+                ("esp_device", .Null),
+                ("root_device", .Null),
+                ("root_mapper", .Null),
+                ("luks_uuid", .Null),
+                ("kernel", text(b.kernel)),
+            ]))
+            o.push("free_space_plan", obj([
+                ("disk", text(disk)),
+                ("needs_mklabel", flag(plan.needs_mklabel)),
+                ("efi_start_b", num(plan.efi_start_b)),
+                ("efi_end_b", num(plan.efi_end_b)),
+                ("root_start_b", num(plan.root_start_b)),
+                ("root_end_b", num(plan.root_end_b)),
+            ]))
         }
     }
+    o.finish()
+}
+
+pub fn user_configuration(a: Answers, b: Build, t: Target) -> str {
+    let disk_config = match t {
+        .FullDisk { disk, size } => full_disk_config(a, disk, size),
+        .FreeSpace { .. } => obj([("config_type", text("pre_mounted_config")), ("mountpoint", text("/mnt"))]),
+    }
+    pretty(obj([
+        ("app_config", .Null),
+        ("archinstall-language", text("English")),
+        ("auth_config", obj([])),
+        ("audio_config", obj([("audio", text("pipewire"))])),
+        ("bootloader_config", obj([("bootloader", text("Limine")), ("uki", flag(false)), ("removable", flag(false))])),
+        ("custom_commands", list([])),
+        ("omarchy_install", omarchy_install(a, b, t)),
+        ("disk_config", disk_config),
+        ("hostname", text(a.hostname)),
+        ("kernels", list([text(b.kernel)])),
+        ("network_config", obj([("type", text("iso"))])),
+        ("ntp", flag(true)),
+        ("parallel_downloads", num(8)),
+        ("script", .Null),
+        ("services", list([])),
+        ("swap", flag(true)),
+        ("timezone", text(a.timezone)),
+        ("locale_config", obj([
+            ("kb_layout", text(a.keyboard)),
+            ("sys_enc", text("UTF-8")),
+            ("sys_lang", text("en_US.UTF-8")),
+        ])),
+        ("mirror_config", obj([
+            ("custom_repositories", list([])),
+            ("custom_servers", servers(b.arch)),
+            ("mirror_regions", obj([])),
+            ("optional_repositories", list([])),
+        ])),
+        ("packages", list([text("base-devel"), text("git"), text("omarchy-keyring"), text(b.settings_package), text(b.runtime_package)])),
+        ("profile_config", obj([("gfx_driver", .Null), ("greeter", .Null), ("profile", obj([]))])),
+        ("version", text("3.0.9")),
+    ]))
 }
 
 pub fn user_credentials(a: Answers) -> str {
-    if a.defer_provisioning { return "{\n    \"users\": []\n}\n" }
-    let p = jq_rsa(a.password)
-    let h = jq_rsa(a.password_hash)
-    let u = jq_rsa(a.username)
-    "{\n    \"encryption_password\": $p,\n    \"root_enc_password\": $h,\n    \"users\": [\n        {\n            \"enc_password\": $h,\n            \"groups\": [],\n            \"sudo\": true,\n            \"username\": $u\n        }\n    ]\n}\n"
+    if a.defer_provisioning { return pretty(obj([("users", list([]))])) }
+    pretty(obj([
+        ("encryption_password", text(a.password)),
+        ("root_enc_password", text(a.password_hash)),
+        ("users", list([
+            obj([
+                ("enc_password", text(a.password_hash)),
+                ("groups", list([])),
+                ("sudo", flag(true)),
+                ("username", text(a.username)),
+            ]),
+        ])),
+    ]))
 }
 
 priv struct NotNumber {
@@ -257,17 +306,13 @@ pub fn emit_main(what: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
             std.sys.Stdio.eprintln("emit: full_disk or free_space")
             return 2
         }
-        let conf = user_configuration(a, b, t)?
+        let conf = user_configuration(a, b, t)
         std.sys.Stdio.write_out("User Configuration:\n$conf\n\nUser Credentials:\n${user_credentials(a)}")?
         0
     } catch {
         NotNumber { name } => {
             std.sys.Stdio.eprintln("$name: not a number")
             2
-        }
-        EmitError { why } => {
-            std.sys.Stdio.eprintln("emit: $why")
-            1
         }
         std.sys.IoError { .. } => 1,
     }
@@ -291,16 +336,10 @@ priv fn sample_build() -> Build {
     Build { kernel: "linux-omarchy", arch: "x86_64", settings_package: "omarchy-settings", runtime_package: "omarchy" }
 }
 
-test "templates have nothing bash would treat specially" {
-    for t in [FULL_DISK, FREE_SPACE, DISK_ENCRYPTION] {
-        assert !t.contains("\\") && !t.contains("`") && !t.contains("$$(")
-    }
-}
-
 test "every variable is filled and the JSON parses" {
     let a = sample_answers()
-    let full = user_configuration(a, sample_build(), Target.FullDisk { disk: "/dev/sda", size: 128_035_676_160 })?
-    let free = user_configuration(a, sample_build(), Target.FreeSpace { disk: "/dev/nvme0n1", plan: FreePlan { needs_mklabel: true } })?
+    let full = user_configuration(a, sample_build(), Target.FullDisk { disk: "/dev/sda", size: 128_035_676_160 })
+    let free = user_configuration(a, sample_build(), Target.FreeSpace { disk: "/dev/nvme0n1", plan: FreePlan { needs_mklabel: true } })
     for s in [full, free] {
         let j = std.json.Value.parse(s)?
         assert json_str(j.get("omarchy_install")?, "language") == "nb"
@@ -309,9 +348,20 @@ test "every variable is filled and the JSON parses" {
     assert json_str(c, "encryption_password") == "pa\"ss\\ø😀"
 }
 
-test "jq -Rsa escapes" {
-    assert jq_rsa("a\"b\\c\n\u{1}\u{7f}ø😀") == r#""a\"b\\c\n\u0001\u007f\u00f8\ud83d\ude00""#
-    assert jq_rsa("-n") == "\"\""
-    assert jq_rsa("-") == "\"-\""
-    assert jq_rsa("-nx") == "\"-nx\""
+test "answers are escaped, ASCII only, and a password like -n is kept" {
+    let a = sample_answers()
+    a.hostname = "a\"b\\c"
+    let conf = user_configuration(a, sample_build(), Target.FullDisk { disk: "/dev/sda", size: 128_035_676_160 })
+    assert json_str(std.json.Value.parse(conf)?, "hostname") == "a\"b\\c"
+    let creds = user_credentials(a)
+    assert creds.contains(r#""encryption_password": "pa\"ss\\\u00f8\ud83d\ude00""#)
+    // the configurator's `echo -n "$password"` writes "" for these
+    for p in ["-n", "-neE"] {
+        a.password = p.clone()
+        assert json_str(std.json.Value.parse(user_credentials(a))?, "encryption_password") == p
+    }
+}
+
+test "the disk screen's answer is one compact line" {
+    assert disk_answer("/dev/sda", "full_disk") == "{\"disk\":\"/dev/sda\",\"install_target\":\"full_disk\"}\n"
 }

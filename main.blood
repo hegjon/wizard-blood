@@ -68,8 +68,7 @@ priv fn disk_main(f: Flags) needs { Machine } fails { Exit } {
         Stop.Sig => fail ui.quit(130, ""),
     }
     ui.leave()
-    let out = "{\"disk\":${jq_rsa(got.disk)},\"install_target\":${jq_rsa(got.target)}}\n"
-    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => fail Exit { code: 1 } }
+    std.sys.Stdio.write_out(disk_answer(got.disk, got.target)) catch { std.sys.IoError { .. } => fail Exit { code: 1 } }
 }
 
 pub fn main() -> u8 needs { Machine } {
