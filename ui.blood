@@ -54,7 +54,7 @@ pub trait Prompt {
     fn key(mut p: Self, k: Key) -> Step
     /// The view ends in an empty line (gum choose's does), which is all bubbletea erases on
     /// Ctrl+C.
-    fn blank_tail(p: Self) -> bool
+    fn blank_tail(_p: Self) -> bool { false }
 }
 
 /// A line of a step's text, over its prompt.
@@ -92,10 +92,11 @@ pub fn truncate(s: str, w: u64) -> str {
     out
 }
 
-pub fn repeat(s: str, n: u64) -> str {
-    let out = ""
-    for _ in 0..n { out.push(s) }
-    out
+/// `s` without its trailing newlines, as bash's `$(…)`.
+pub fn chomp(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\n' { end -= 1 }
+    "${s[..end]}"
 }
 
 priv fn widest(lines: Vec<str>) -> u64 {
@@ -126,9 +127,7 @@ pub fn load_logo(path: str) -> Logo needs { Machine } fails { Exit } {
             fail Exit { code: 1 }
         }
     }
-    let end = text.len()
-    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
-    let lines = "${text[..end]}".split("\n")
+    let lines = chomp(text).split("\n")
     let width = widest(lines)
     Logo { path: path.clone(), lines, width }
 }
@@ -200,8 +199,8 @@ pub fn Ui.quit(ui: Ui, code: u8, msg: str) -> Exit needs { Machine } {
 /// the prompt left on screen; exit 1.
 pub fn Ui.abort(ui: Ui, iso: Catalog, why: str) -> Exit needs { Machine } {
     let (cols, _) = ui.term.size()
-    let pad = repeat(" ", column(Rect { x: 0, y: 0, w: cols, h: 1 }, ui.logo.width).x)
-    let retry = iso.t("abort.retry", ["./.automated_script.sh"])
+    let pad = " ".repeat(column(Rect { x: 0, y: 0, w: cols, h: 1 }, ui.logo.width).x)
+    let retry = iso.t1("abort.retry", "./.automated_script.sh")
     ui.quit(1, "$pad$why\n\n$pad$retry")
 }
 
@@ -238,6 +237,12 @@ pub fn Ui.run<P: Prompt>(mut ui: Ui, intro: Vec<Say>, mut p: P) needs { Machine 
             }
         }
     }
+}
+
+/// A yes or no question; Esc and Ctrl+C are "No".
+pub fn Ui.ask(mut ui: Ui, intro: Vec<Say>, mut c: Confirm) -> bool needs { Machine } {
+    ui.run(intro, mut c) catch { Stop.Back | Stop.Sig => return false }
+    c.val
 }
 
 // ---------------------------------------------------------------- greeter
@@ -293,21 +298,21 @@ pub fn Ui.greeter(mut ui: Ui, mut g: Greeter, ready: str) -> bool needs { Machin
         mark_ready(ready)
         // Started once per layout: without ttfx, not tried again on every key.
         let anim = colorshift(ui.term, ui.logo.path, below)
-        let end: Option<Step> = loop {
+        let end = loop {
             match ui.term.event(-1) {
-                .Gone => break .Some(Step.Back),
+                .Gone => break Step.Back,
                 // Laid out again for the new size, with the animation started over on it.
-                .Resize => break .None,
+                .Resize => break Step.More,
                 .Tick => {}
                 .Key { key } => {
-                    if key.is_ctrl('c') { break .Some(Step.More) }
-                    if g.key(key) == Step.Done { break .Some(Step.Done) }
+                    if key.is_ctrl('c') { break Step.Back }
+                    if g.key(key) == Step.Done { break Step.Done }
                     let _ = ui.draw_greeter(g)
                 }
             }
         }
         halt(ui.term, move anim)
-        if end == .Some(Step.More) {
+        if end == Step.Back {
             // SIGINT ends bash's greeter with the screen as it was: kept, the cursor under the
             // choices.
             ui.cut = below + 4 + if g.try_hint.is_some() { 1 } else { 0 }
@@ -315,8 +320,7 @@ pub fn Ui.greeter(mut ui: Ui, mut g: Greeter, ready: str) -> bool needs { Machin
         }
         // ttfx stopped mid-frame leaves its colours on the logo
         ui.term.clear()
-        if end == .Some(Step.Done) { return g.sel == 1 }
-        if end == .Some(Step.Back) { fail Stop.Sig }
+        if end == Step.Done { return g.sel == 1 }
     }
 }
 
@@ -344,12 +348,7 @@ priv fn mark_ready(path: str) needs { Machine } {
 
 /// A text file, None when it can't be read.
 pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
+    (try std.sys.Fs.read_text(path)).ok()
 }
 
 /// The configurator's greeter animation: ttfx's colorshift over the logo, a green base with a
@@ -362,49 +361,35 @@ priv fn colorshift(t: Term, logo: str, below: u64) -> Option<std.sys.IoChild> ne
     let bright = if kms { "9ece6a" } else { "10" }
     let cyan = if kms { "7dcfff" } else { "6" }
     let (cols, _) = t.size()
-    let c = std.sys.command("ttfx")
     // ttfx centres two columns right of plain centring.
     let canvas = if cols > 2 { cols - 2 } else { cols }
-    for a in ["-i", logo.clone(), "--canvas-width", "$canvas", "--anchor-text", "c", "--frame-rate", "60", "--reuse-canvas"] {
-        std.sys.arg(mut c, a)
-    }
-    if !kms { std.sys.arg(mut c, "--xterm-colors") }
-    for a in ["colorshift", "--gradient-stops", green.clone(), bright.clone(), cyan, bright.clone()] { std.sys.arg(mut c, a) }
-    for a in ["--gradient-frames", "3", "--cycles", "1000", "--final-gradient-stops", green] { std.sys.arg(mut c, a) }
+    let args: Vec<str> = [
+        "-i", logo.clone(), "--canvas-width", "$canvas", "--anchor-text", "c", "--frame-rate", "60", "--reuse-canvas",
+    ]
+    if !kms { args.push("--xterm-colors") }
+    args.append_move([
+        "colorshift", "--gradient-stops", green.clone(), bright.clone(), cyan, bright, "--gradient-frames", "3",
+        "--cycles", "1000", "--final-gradient-stops", green,
+    ])
     // ttfx ends its lines with a bare newline, as the bash greeter's cooked output turns into a
     // carriage return too; raw mode has that off. Everything here moves the cursor absolutely, so
     // it doesn't mind.
     t.onlcr(true)
     t.write("\x1b[${below + 1};1H\x1b7")
-    try {
-        .Some(std.sys.spawn_io(c, std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Null,
-            stdout: std.sys.Stream.File { path: "/dev/tty", append: true },
-            stderr: std.sys.Stream.Null,
-            own_group: false,
-            reset_sigpipe: true,
-        })?)
-    } catch {
-        std.sys.IoError { .. } => {
-            // No ttfx: the tty goes back to raw output, and the logo stays plain.
-            t.onlcr(false)
-            .None
-        }
-    }
+    let anim = spawn(cmd("ttfx", args), .Null, .File { path: "/dev/tty", append: true })
+    // No ttfx: the tty goes back to raw output, and the logo stays plain.
+    if anim.is_none() { t.onlcr(false) }
+    anim
 }
 
 /// Ends the animation, leaving its last frame on screen.
 priv fn halt(t: Term, move anim: Option<std.sys.IoChild>) needs { Machine } {
-    match move anim {
-        .Some(c) => {
-            // SIGTERM as the bash greeter's `kill`: ttfx lets go of the tty cleanly, where
-            // SIGKILL can cut an escape sequence short and swallow what follows.
-            std.sys.Process.kill(c.pid().to_u64(), std.os.SIGTERM) catch { std.os.Errno { .. } => {} }
-            let _ = std.sys.IoChild.wait(move c) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
-            t.onlcr(false)
-        }
-        .None => {}
-    }
+    let .Some(c) = move anim else { return }
+    // SIGTERM as the bash greeter's `kill`: ttfx lets go of the tty cleanly, where SIGKILL can cut
+    // an escape sequence short and swallow what follows.
+    let _ = try std.sys.Process.kill(c.pid().to_u64(), std.os.SIGTERM)
+    let _ = try std.sys.IoChild.wait(move c)
+    t.onlcr(false)
 }
 
 // ---------------------------------------------------------------- choose
@@ -529,11 +514,7 @@ priv fn TextLine.cut(mut l: TextLine, from: u64, to: u64) {
 priv fn TextLine.key(mut l: TextLine, k: Key, secret: bool) -> bool {
     let n = l.value.len()
     if k.typed() is .Some(c) {
-        l.value.push(c)
-        for i in 0..n - l.pos {
-            l.value[n - i] = l.value[n - i - 1]
-        }
-        l.value[l.pos] = c
+        let _ = try l.value.insert(l.pos, c)
         l.pos += 1
         return true
     }
@@ -667,8 +648,7 @@ pub struct Filter {
 }
 
 pub fn Filter.new(header: str, placeholder: str, move items: Vec<str>, rows: u64) -> Filter {
-    let hits: Vec<u64> = []
-    for i in 0..items.len() { hits.push(i) }
+    let hits: Vec<u64> = [i for i in 0..items.len()]
     Filter { header: header.clone(), placeholder: placeholder.clone(), items, rows, hits }
 }
 
@@ -680,7 +660,7 @@ impl Prompt for Filter {
         let w = std.num.max(a.w, 10)
         let lines = header_lines(p.header, w)
         let input: Vec<Span> = [Span { text: "> ", style: fg(FAINT) }]
-        for s in move p.query.spans(p.placeholder, false, GRAY, f.cursor) { input.push(s) }
+        input.append_move(p.query.spans(p.placeholder, false, GRAY, f.cursor))
         lines.push(Line { spans: input })
         // gum filter --height N shows N-1 matches under the header.
         let rows = std.num.max(std.num.min(less(p.rows, 1), less(a.h, lines.len())), 1)
@@ -716,8 +696,6 @@ impl Prompt for Filter {
         }
         Step.More
     }
-
-    fn blank_tail(_p: Self) -> bool { false }
 }
 
 // ---------------------------------------------------------------- input
@@ -741,7 +719,7 @@ pub fn Input.value(p: Input) -> str { p.line.text() }
 impl Prompt for Input {
     fn render(mut p: Self, mut f: Frame, a: Rect) {
         let spans: Vec<Span> = [Span { text: p.prompt.clone(), style: fg(PROMPT) }]
-        for s in move p.line.spans(p.placeholder, p.password, ACCENT, f.cursor) { spans.push(s) }
+        spans.append_move(p.line.spans(p.placeholder, p.password, ACCENT, f.cursor))
         let lines: Vec<Line> = [Line { spans }]
         if !p.notice.is_empty() {
             lines.push(Line.raw(""))
@@ -756,8 +734,6 @@ impl Prompt for Input {
         if p.line.key(k, p.password) && k.typed().is_some() { p.notice = "" }
         Step.More
     }
-
-    fn blank_tail(_p: Self) -> bool { false }
 }
 
 // ---------------------------------------------------------------- confirm
@@ -773,8 +749,8 @@ pub fn table_lines(rows: Vec<(str, str)>) -> Vec<Line> {
         w0 = std.num.max(w0, std.text.str_width(r.0) + 2)
         w1 = std.num.max(w1, std.text.str_width(r.1) + 2)
     }
-    let a = repeat("─", w0)
-    let b = repeat("─", w1)
+    let a = "─".repeat(w0)
+    let b = "─".repeat(w1)
     out.push(Line.raw("╭$a┬$b╮"))
     for i in 0..rows.len() {
         let bold = Style { bold: i == 1 }
@@ -782,9 +758,9 @@ pub fn table_lines(rows: Vec<(str, str)>) -> Vec<Line> {
             spans: [
                 Span { text: "│ " },
                 Span { text: rows[i].0.clone(), style: bold },
-                Span { text: "${repeat(" ", w0 - 1 - std.text.str_width(rows[i].0))}│ " },
+                Span { text: "${" ".repeat(w0 - 1 - std.text.str_width(rows[i].0))}│ " },
                 Span { text: rows[i].1.clone(), style: bold },
-                Span { text: "${repeat(" ", w1 - 1 - std.text.str_width(rows[i].1))}│" },
+                Span { text: "${" ".repeat(w1 - 1 - std.text.str_width(rows[i].1))}│" },
             ],
         })
         if i == 0 { out.push(Line.raw("├$a┼$b┤")) }
@@ -870,14 +846,12 @@ impl Prompt for Confirm {
         if k.code is .Left | .Right | .Tab | .BackTab || ch == 'h' || ch == 'l' { p.val = !p.val }
         Step.More
     }
-
-    fn blank_tail(_p: Self) -> bool { false }
 }
 
 /// The button fills its `w` columns, also where a wide character that is cut leaves one over.
 priv fn draw_button(mut f: Frame, x: u64, y: u64, w: u64, label: str, on: bool) {
     let style = if on { Style { fg: BLACK, bg: GREEN } } else { Style { fg: GRAY, bg: BLACK } }
-    f.line(x, y, w, Line.styled(repeat(" ", w), style))
+    f.line(x, y, w, Line.styled(" ".repeat(w), style))
     f.line(x, y, w, Line.styled(label, style))
 }
 

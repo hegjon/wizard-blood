@@ -258,11 +258,8 @@ priv struct NotNumber {
 }
 
 priv fn env_num(name: str) -> i64 needs { std.sys.Env } fails { NotNumber } {
-    try {
-        std.num.parse_i64(env_or(name, ""))?
-    } catch {
-        std.Malformed { .. } => fail NotNumber { name: name.clone() },
-        std.Overflow { .. } => fail NotNumber { name: name.clone() },
+    std.num.parse_i64(env_or(name, "")) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail NotNumber { name: name.clone() },
     }
 }
 

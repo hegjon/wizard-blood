@@ -30,14 +30,7 @@ priv fn jstr(v: std.json.Value, key: str) -> str {
     }
 }
 
-priv fn number(s: str) -> i64 {
-    try {
-        std.num.parse_i64(s)?
-    } catch {
-        std.Malformed { .. } => 0,
-        std.Overflow { .. } => 0,
-    }
-}
+priv fn number(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
 
 priv fn dev_from(v: std.json.Value) -> Dev {
     let rm = jstr(v, "rm")
@@ -60,8 +53,8 @@ priv fn dev_from(v: std.json.Value) -> Dev {
             let fs = if c.fstype.is_empty() { "unknown" } else { c.fstype.clone() }
             d.parts.push(if c.mountpoint.is_empty() { fs } else { "$fs(${c.mountpoint})" })
         }
-        for n in c.names { d.names.push(n.clone()) }
-        for p in c.parts { d.parts.push(p.clone()) }
+        d.names.append_cloned(c.names)
+        d.parts.append_cloned(c.parts)
     }
     d
 }
@@ -69,10 +62,8 @@ priv fn dev_from(v: std.json.Value) -> Dev {
 /// The devices in the list at `key`.
 priv fn devs_in(v: std.json.Value, key: str) -> Vec<Dev> {
     let out: Vec<Dev> = []
-    if v.get_view(key) is .Some(list) {
-        if list is std.json.Value.List { items } {
-            for i in 0..items.len() { out.push(dev_from(items.get(i))) }
-        }
+    if v.get_view(key) is .Some(list) && list is std.json.Value.List { items } {
+        for i in 0..items.len() { out.push(dev_from(items.get(i))) }
     }
     out
 }
@@ -89,7 +80,7 @@ pub struct NoDisks {
 pub fn disks(fixture: str, t: Catalog) -> Vec<Dev> needs { Machine } fails { NoDisks } {
     let devs = read_disks(fixture)?
     let found = candidates(devs, if fixture.is_empty() { boot_disk(devs) } else { "" })
-    if found.is_empty() { fail NoDisks { why: t.t("disk.none", []) } }
+    if found.is_empty() { fail NoDisks { why: t.t("disk.none") } }
     found
 }
 
@@ -112,16 +103,14 @@ priv fn read_disks(fixture: str) -> Vec<Dev> needs { Machine } fails { NoDisks }
 }
 
 priv fn is_disk_name(n: str) -> bool {
-    for p in ["/dev/sd", "/dev/hd", "/dev/vd", "/dev/nvme", "/dev/mmcblk", "/dev/xv"] {
-        if n.starts_with(p) { return true }
-    }
-    false
+    let kinds: Vec<str> = ["/dev/sd", "/dev/hd", "/dev/vd", "/dev/nvme", "/dev/mmcblk", "/dev/xv"]
+    kinds.any { p => n.starts_with(p) }
 }
 
 /// The index after the digits of `s` from `at`.
 priv fn past_digits(s: str, at: u64) -> u64 {
     let i = at
-    while i < s.len() && digit_byte(s.byte(i)) { i += 1 }
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
     i
 }
 
@@ -149,7 +138,7 @@ priv fn candidates(devs: Vec<Dev>, exclude: str) -> Vec<Dev> needs { std.sys.Fs 
             inside.push(d.clone())
         }
     }
-    for d in move outside { inside.push(d) }
+    inside.append_move(outside)
     inside
 }
 
@@ -207,11 +196,7 @@ priv fn free_listed(out: str) -> bool {
 
 priv fn uefi(over: str) -> bool needs { std.sys.Fs } {
     if over != "auto" { return over == "yes" }
-    try {
-        std.sys.Fs.exists("/sys/firmware/efi")?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    std.sys.Fs.exists("/sys/firmware/efi") ?? false
 }
 
 /// The disk the installer itself runs from, or "".
@@ -289,10 +274,9 @@ pub fn Select.run(mut s: Select, mut ui: Ui) -> Install needs { Machine } fails 
 priv fn Select.disk_form(s: Select, mut ui: Ui, cur: u64) -> u64 needs { Machine } fails { Stop } {
     if s.disks.len() == 1 { return 0 }
     loop {
-        let items: Vec<str> = []
-        for d in s.disks { items.push(disk_info(d)) }
+        let items: Vec<str> = [disk_info(d) for d in s.disks]
         try {
-            return select(mut ui, s.t.t("disk.intro", []), s.t.t("disk.header", []), items, cur)?
+            return select(mut ui, s.t.t("disk.intro"), s.t.t("disk.header"), items, cur)?
         } catch {
             Stop.Back => {}
             Stop.Sig => fail Stop.Sig,
@@ -308,18 +292,18 @@ priv fn Select.install_mode_form(s: Select, mut ui: Ui, disk: str, only: bool) -
     if !has_free_region(disk, s.free) { return ("full_disk", false) }
     // free space is UEFI-only; a single choice is no choice
     let targets: Vec<str> = ["full_disk"]
-    let items: Vec<str> = [s.t.t("mode.fullDisk", [])]
+    let items: Vec<str> = [s.t.t("mode.fullDisk")]
     if uefi(s.uefi) {
         targets.push("free_space")
-        items.push(s.t.t("mode.freeSpace", []))
+        items.push(s.t.t("mode.freeSpace"))
     }
     if !only {
         targets.push("other_disk")
-        items.push(s.t.t("mode.otherDisk", []))
+        items.push(s.t.t("mode.otherDisk"))
     }
     if targets.len() == 1 { return ("full_disk", false) }
     try {
-        let i = select(mut ui, s.t.t("mode.intro", []), s.t.t("mode.header", [disk.clone()]), items, 0)?
+        let i = select(mut ui, s.t.t("mode.intro"), s.t.t1("mode.header", disk), items, 0)?
         (targets[i].clone(), true)
     } catch {
         Stop.Back => ("other_disk", true),
@@ -349,9 +333,9 @@ priv fn Select.notices(mut s: Select, disk: str, only: bool) -> (Vec<Say>, bool)
     let fw: Vec<Say> = []
     let warn: Vec<Say> = []
     for l in std.text.lines(out) {
-        let .Some(tab) = (try l.find("\t")).ok() else { continue }
-        let text = "${l[tab + 1..]}"
-        match "${l[..tab]}" {
+        let .Some(tagged) = (try l.split_once("\t")).ok() else { continue }
+        let text = tagged.after.clone()
+        match tagged.before {
             "fw" => fw.push(Say { text, color: if fw.is_empty() { RED } else { NORMAL } }),
             "warn" => warn.push(Say { text, color: RED }),
             "detail" => warn.push(Say { text }),
@@ -362,11 +346,9 @@ priv fn Select.notices(mut s: Select, disk: str, only: bool) -> (Vec<Say>, bool)
         if !fw.is_empty() { fw.push(Say { text: "" }) }
         s.firmware = .Some(fw)
     }
-    if s.firmware is .Some(staged) {
-        for l in staged { lines.push(l.clone()) }
-    }
+    if s.firmware is .Some(staged) { lines.append_cloned(staged) }
     let shared = !warn.is_empty()
-    for l in move warn { lines.push(l) }
+    lines.append_move(warn)
     if shared { lines.push(Say { text: "" }) }
     (lines, shared)
 }
@@ -377,11 +359,11 @@ priv fn Select.confirm_overwrite(mut s: Select, mut ui: Ui, i: u64, only: bool) 
 {
     let name = s.disks[i].name.clone()
     let (intro, shared) = s.notices(name, only)
-    intro.push(Say { text: s.t.t("overwrite.warning", []) })
+    intro.push(Say { text: s.t.t("overwrite.warning") })
     let c = Confirm.new(
-        s.t.t("overwrite.prompt", [disk_info(s.disks[i])]),
-        s.t.t("install.yes", []),
-        s.t.t("common.change", []),
+        s.t.t1("overwrite.prompt", disk_info(s.disks[i])),
+        s.t.t("install.yes"),
+        s.t.t("common.change"),
     )
     c.center = true
     // gum confirm --default=false under a shared-ESP warning

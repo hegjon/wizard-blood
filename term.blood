@@ -210,8 +210,7 @@ pub fn Key.is_ctrl(k: Key, c: u32) -> bool { k.ctrl && k.code == Code.Char(c) }
 
 /// The character a key types: no Ctrl or Alt held.
 pub fn Key.typed(k: Key) -> Option<u32> {
-    if k.ctrl || k.alt { return .None }
-    if k.code is .Char(c) { .Some(c) } else { .None }
+    if k.code is .Char(c) && !k.ctrl && !k.alt { .Some(c) } else { .None }
 }
 
 /// What the bytes read so far are.
@@ -388,10 +387,10 @@ pub fn Term.write(t: Term, s: [u8]) needs { Machine } {
 
 /// The size in columns and rows; 80 by 24 for a terminal that does not say.
 pub fn Term.size(t: Term) -> (u64, u64) needs { Machine } {
-    let ws = std.os.term_winsize(t.out) catch {
-        std.os.Errno { .. } => std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 },
+    if (try std.os.term_winsize(t.out)).ok() is .Some(ws) && ws.rows > 0 && ws.cols > 0 {
+        return (ws.cols.to_u64(), ws.rows.to_u64())
     }
-    if ws.rows == 0 || ws.cols == 0 { (80, 24) } else { (ws.cols.to_u64(), ws.rows.to_u64()) }
+    (80, 24)
 }
 
 /// An empty frame of the terminal's size.

@@ -36,45 +36,25 @@ pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
 
 /// A file's bytes; None when it can't be read.
 pub fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
+    (try std.sys.Fs.read(path)).ok()
 }
 
 /// A JSON file's value; None when it can't be read or parsed.
 pub fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     let .Some(raw) = read_file(path) else { return .None }
-    try {
-        .Some(std.json.Value.parse_bytes(raw)?)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+    (try std.json.Value.parse_bytes(raw)).ok()
 }
 
 /// Whether `path` is a regular file, following symlinks (`[[ -f path ]]`).
 pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is std.sys.FileKind.File
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(st) && st.kind is .File
 }
 
-priv fn cjk(code: str) -> bool {
-    code.starts_with("zh-") || code == "ja" || code == "ko"
-}
-
-/// i18n_needs_kmscon: CJK scripts the VT font cannot draw.
-pub fn needs_kmscon(dir: str, code: str) -> bool needs { std.sys.Fs } {
-    cjk(code) && is_file("$dir/$code.json")
-}
-
-/// i18n_translated: the ISO has a catalog for `code` and the console can draw it.
+/// i18n_translated: the ISO has a catalog for `code` and the console can draw it, which for the
+/// CJK scripts takes kmscon.
 pub fn translated(dir: str, code: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !code_ok(code) || read_file("$dir/$code.json").is_none() { return false }
-    !needs_kmscon(dir, code) || kmscon_on()
+    let cjk = code.starts_with("zh-") || code == "ja" || code == "ko"
+    code_ok(code) && read_file("$dir/$code.json").is_some() && (!cjk || kmscon_on())
 }
 
 /// A text catalog: English with a language's own strings laid over it, so a key the
@@ -83,37 +63,30 @@ pub struct Catalog {
     pub map: Map<str, str>,
 }
 
+/// The JSON files at `paths` that can be read, each laid over the ones before.
+priv fn Catalog.load(paths: Vec<str>) -> Catalog needs { std.sys.Fs } {
+    let map: Map<str, str> = Map.new()
+    for p in paths {
+        if read_json(p) is .Some(v) { flatten("", v, mut map) }
+    }
+    Catalog { map }
+}
+
 /// The ISO's strings (bash's `t`): `<dir>/<code>.json`, drawable on this console or not.
 pub fn Catalog.iso(dir: str, code: str) -> Catalog needs { std.sys.Fs } {
-    let map: Map<str, str> = Map.new()
-    if read_json("$dir/en.json") is .Some(v) { flatten("", v, mut map) }
-    if code != "en" && read_json("$dir/$code.json") is .Some(v) { flatten("", v, mut map) }
-    Catalog { map }
+    Catalog.load(["$dir/en.json", "$dir/$code.json"])
 }
 
 /// The setup form's strings (bash's `form_text`): `<dir>/<lang>/cli.json`.
 pub fn Catalog.form(dir: str, lang: str) -> Catalog needs { std.sys.Fs } {
-    let map: Map<str, str> = Map.new()
-    if read_json("$dir/en/cli.json") is .Some(v) { flatten("", v, mut map) }
-    if lang != "en" && code_ok(lang) && read_json("$dir/$lang/cli.json") is .Some(v) {
-        flatten("", v, mut map)
-    }
-    Catalog { map }
+    Catalog.load(["$dir/en/cli.json", "$dir/$lang/cli.json"])
 }
 
-/// The text for `key`, with `%1`, `%2`, … replaced by `args`.
-pub fn Catalog.t(c: Catalog, key: str, args: Vec<str>) -> str {
-    subst(c.map.lookup(key) ?? key.clone(), args)
-}
+/// The text for `key`.
+pub fn Catalog.t(c: Catalog, key: str) -> str { c.map.lookup(key) ?? key.clone() }
 
-/// `%1`, `%2`, … in order, as bash's `${text//%$i/$arg}` loop does.
-pub fn subst(s: str, args: Vec<str>) -> str {
-    let out = s.clone()
-    for i in 0..args.len() {
-        out = out.replace("%${i + 1}", args[i])
-    }
-    out
-}
+/// The text for `key`, with its `%1` replaced by `arg`.
+pub fn Catalog.t1(c: Catalog, key: str, arg: str) -> str { c.t(key).replace("%1", arg) }
 
 /// A JSON value's strings by dotted key (`setupForm.usernamePrompt`), as jq paths read them.
 priv fn flatten(prefix: str, v: std.json.Value, mut into: Map<str, str>) {
@@ -124,19 +97,14 @@ priv fn flatten(prefix: str, v: std.json.Value, mut into: Map<str, str>) {
                 flatten(p, values.get(i), mut into)
             }
         }
-        std.json.Value.Str { .. } => {
-            if v.as_str_view() is .Some(s) { into.insert(prefix.clone(), s.to_owned()) }
-        }
+        std.json.Value.Str { value } => into.insert(prefix.clone(), value.clone()),
         _ => {}
     }
 }
 
 /// The string at `key` of an object, or "".
 pub fn json_str(v: std.json.Value, key: str) -> str {
-    if v.get_view(key) is .Some(x) {
-        if x.as_str_view() is .Some(s) { return s.to_owned() }
-    }
-    ""
+    if v.get_view(key) is .Some(x) && x.as_str_view() is .Some(s) { s.to_owned() } else { "" }
 }
 
 /// One row of omarchy's default/i18n/locales.json.
@@ -222,9 +190,13 @@ test "language codes" {
     for bad in ["", "e", "engl", "EN", "pt-br", "pt-BRA", "pt_BR", "../x"] { assert !code_ok(bad) }
 }
 
-test "substitution" {
-    assert subst("%1 on %2, %1", ["a", "b"]) == "a on b, a"
-    assert subst("plain", []) == "plain"
+test "a text and its argument" {
+    let map: Map<str, str> = Map.new()
+    map.insert("k", "%1 on %1")
+    let c = Catalog { map }
+    assert c.t1("k", "a") == "a on a"
+    assert c.t("k") == "%1 on %1"
+    assert c.t("none") == "none"
 }
 
 test "nested catalogs flatten to dotted keys" {

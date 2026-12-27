@@ -44,18 +44,17 @@ pub enum NameCheck {
     Reserved,
 }
 
-priv fn lower_byte(b: u8) -> bool { b >= 'a' && b <= 'z' }
-
-priv fn digit_byte(b: u8) -> bool { b >= '0' && b <= '9' }
+/// `[a-z0-9]`
+priv fn lower_alnum(b: u8) -> bool { std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) }
 
 /// `^[a-z_][a-z0-9_-]*[$]?$` then the reserved list. (omarchy_username_taken is `return 1`.)
 pub fn check_username(u: str) -> NameCheck {
     let n = u.len()
     if n > 0 && u.byte(n - 1) == '$' { n -= 1 }
-    if n == 0 || !(lower_byte(u.byte(0)) || u.byte(0) == '_') { return NameCheck.Invalid }
+    if n == 0 || !(std.text.is_ascii_lower(u.byte(0)) || u.byte(0) == '_') { return NameCheck.Invalid }
     for i in 1..n {
         let b = u.byte(i)
-        if !(lower_byte(b) || digit_byte(b) || b == '_' || b == '-') { return NameCheck.Invalid }
+        if !(lower_alnum(b) || b == '_' || b == '-') { return NameCheck.Invalid }
     }
     if RESERVED.contains(" $u ") { NameCheck.Reserved } else { NameCheck.Fine }
 }
@@ -77,7 +76,7 @@ pub fn slug(s: str) -> str {
     let dash = false
     for i in 0..low.len() {
         let b = low.byte(i)
-        if lower_byte(b) || digit_byte(b) {
+        if lower_alnum(b) {
             if dash && !out.is_empty() { out.push("-") }
             dash = false
             out.push(low[i..i + 1])
@@ -103,20 +102,7 @@ priv fn head(s: str, n: u64) -> str {
 /// `s` up to its first space.
 priv fn first_word(s: str) -> str { "${s[..s.find(" ") ?? s.len()]}" }
 
-/// `$(<path)`: a file without its trailing newlines.
-priv fn read(path: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(s) = read_text(path) else { return .None }
-    let n = s.len()
-    while n > 0 && s.byte(n - 1) == '\n' { n -= 1 }
-    .Some("${s[..n]}")
-}
-
-priv fn has_any(s: str, keys: Vec<str>) -> bool {
-    for k in keys {
-        if s.contains(k) { return true }
-    }
-    false
-}
+priv fn has_any(s: str, keys: Vec<str>) -> bool { keys.any { k => s.contains(k) } }
 
 /// sed 's/([^)]*)//g'
 priv fn unparen(s: str) -> str {
@@ -137,10 +123,10 @@ priv fn unparen(s: str) -> str {
 pub fn hardware_name(dmi: str, tree: str) -> str needs { std.sys.Fs } {
     let vendor = ""
     let model = ""
-    if read("$dmi/sys_vendor") is .Some(v) {
-        let f = if std.text.lower(v) == "lenovo" { "product_version" } else { "product_name" }
-        model = read("$dmi/$f") ?? ""
-        vendor = v
+    if read_text("$dmi/sys_vendor") is .Some(v) {
+        vendor = chomp(v)
+        let f = if std.text.lower(vendor) == "lenovo" { "product_version" } else { "product_name" }
+        model = chomp(read_text("$dmi/$f") ?? "")
     } else if read_file(tree) is .Some(b) {
         let m = std.text.from_utf8_lossy(b).replace("\0", "")
         vendor = first_word(m)
@@ -201,61 +187,33 @@ pub fn cmd(program: str, args: Vec<str>) -> std.sys.Command {
     c
 }
 
-/// Starts `c` with its output kept for `collect` and its errors dropped; None when it can't start.
-priv fn start(c: std.sys.Command, stdin: std.sys.StdinMode) -> Option<std.sys.IoChild> needs { std.sys.Process } {
-    try {
-        .Some(std.sys.spawn_io(c, std.sys.SpawnOptions {
-            stdin,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.Null,
-            own_group: false,
-            reset_sigpipe: true,
-        })?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
+/// Starts `c`, its errors dropped; None when it can't start.
+pub fn spawn(c: std.sys.Command, stdin: std.sys.StdinMode, move stdout: std.sys.Stream) -> Option<std.sys.IoChild>
+    needs { std.sys.Process }
+{
+    let opts = std.sys.SpawnOptions { stdin, stdout, stderr: .Null, own_group: false, reset_sigpipe: true }
+    (try std.sys.spawn_io(c, opts)).ok()
 }
 
 /// Waits for a started program and takes what it printed; None when it didn't start.
 priv fn collect(move c: Option<std.sys.IoChild>) -> Option<Ran> needs { std.sys.Process } {
-    match move c {
-        .Some(child) => {
-            try {
-                let o = std.sys.IoChild.close(move child)?
-                .Some(Ran { ok: o.status == std.sys.Exit.Code(0), out: o.stdout })
-            } catch {
-                std.sys.IoError { .. } => .None,
-            }
-        }
-        .None => .None,
-    }
+    let .Some(child) = move c else { return .None }
+    let .Some(o) = (try std.sys.IoChild.close(move child)).ok() else { return .None }
+    .Some(Ran { ok: o.status == std.sys.Exit.Code(0), out: o.stdout })
 }
 
 /// `$(program args… </dev/null 2>/dev/null)`; None when it can't start.
 pub fn capture(c: std.sys.Command) -> Option<Ran> needs { std.sys.Process } {
-    collect(start(c, std.sys.StdinMode.Null))
+    collect(spawn(c, .Null, .Capture))
 }
 
 /// openssl passwd -6 -stdin, as setup-form.sh hashes.
 pub fn password_hash(pw: str) -> Option<str> needs { std.sys.Process } {
-    let c = start(cmd("openssl", ["passwd", "-6", "-stdin"]), std.sys.StdinMode.Pipe)
-    match move c {
-        .Some(child) => {
-            let sent = try {
-                child.write_all(pw)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let r = collect(.Some(move child))
-            if r is .Some(ran) {
-                let h = std.text.trim(ran.out)
-                if sent && ran.ok && !h.is_empty() { return .Some(h) }
-            }
-            .None
-        }
-        .None => .None,
-    }
+    let .Some(child) = spawn(cmd("openssl", ["passwd", "-6", "-stdin"]), .Pipe, .Capture) else { return .None }
+    let sent = (try child.write_all(pw)).is_ok()
+    let .Some(r) = collect(.Some(move child)) else { return .None }
+    let h = std.text.trim(r.out)
+    if sent && r.ok && !h.is_empty() { .Some(h) } else { .None }
 }
 
 /// The timezone list and the geo guess, which run while the visitor reads the greeter.
@@ -267,12 +225,12 @@ pub struct Lookups {
 /// Starts both; neither when the timezone is preset and never asked (`wanted` false).
 pub fn Lookups.start(wanted: bool) -> Lookups needs { std.sys.Env, std.sys.Process } {
     let list: Option<std.sys.IoChild> = if wanted && std.sys.Env.var("OMARCHY_TIMEZONES_FILE").is_none() {
-        start(cmd("timedatectl", ["list-timezones"]), std.sys.StdinMode.Null)
+        spawn(cmd("timedatectl", ["list-timezones"]), .Null, .Capture)
     } else {
         .None
     }
     let geo: Option<std.sys.IoChild> = if wanted && std.sys.Env.var("OMARCHY_NO_GEO").is_none() {
-        start(cmd("curl", ["-fsS", "--max-time", "5", "https://geo.omarchy.org/"]), std.sys.StdinMode.Null)
+        spawn(cmd("curl", ["-fsS", "--max-time", "5", "https://geo.omarchy.org/"]), .Null, .Capture)
     } else {
         .None
     }
@@ -291,10 +249,7 @@ pub fn Lookups.finish(move l: Lookups) -> (Vec<str>, str) needs { std.sys.Env, s
     } else {
         ""
     }
-    let guess = ""
-    if collect(move geo) is .Some(r) {
-        if r.ok { guess = geo_timezone(r.out) }
-    }
+    let guess = if collect(move geo) is .Some(r) && r.ok { geo_timezone(r.out) } else { "" }
     (std.text.lines(text), guess)
 }
 
@@ -306,19 +261,12 @@ pub fn Lookups.drop(move l: Lookups) needs { std.sys.Process } {
 }
 
 priv fn stop(move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
-    match move c {
-        .Some(child) => std.sys.IoChild.abort(move child),
-        .None => {}
-    }
+    if move c is .Some(child) { std.sys.IoChild.abort(move child) }
 }
 
 /// The timezone geo.omarchy.org answered, or "".
 priv fn geo_timezone(body: str) -> str {
-    try {
-        json_str(std.json.Value.parse(body)?, "timezone")
-    } catch {
-        std.json.Bad { .. } => "",
-    }
+    if (try std.json.Value.parse(body)).ok() is .Some(v) { json_str(v, "timezone") } else { "" }
 }
 
 // ---------------------------------------------------------------- tests
@@ -353,7 +301,7 @@ test "hostnames" {
     assert generate_hostname("jonny", "lenovo thinkpadx200") == "jonny-lenovo-thinkpadx200"
     assert generate_hostname("jonny", "  ") == "jonny-omarchy"
     assert generate_hostname("___", " ") == "omarchy"
-    assert hostname_ok("a") && !hostname_ok("-a") && !hostname_ok(repeat("a", 64))
+    assert hostname_ok("a") && !hostname_ok("-a") && !hostname_ok("a".repeat(64))
 }
 
 test "parentheses go from a model name" {

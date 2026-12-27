@@ -64,7 +64,7 @@ priv fn disk_main(f: Flags) needs { Machine } fails { Exit } {
     let ui = Ui.open(logo)?
     let pick = Select { t: t.clone(), disks: found, uefi: f.uefi.clone(), free: f.free.clone(), language: "" }
     let got = pick.run(mut ui) catch {
-        Stop.Back => fail ui.quit(1, t.t("abort.default", [])),
+        Stop.Back => fail ui.quit(1, t.t("abort.default")),
         Stop.Sig => fail ui.quit(130, ""),
     }
     ui.leave()
